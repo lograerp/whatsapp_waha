@@ -144,7 +144,7 @@
                 <separator/>
                 <filter string="Today" name="today" domain="[('wa_timestamp', '&gt;=', context_today().strftime('%Y-%m-%d 00:00:00')), ('wa_timestamp', '&lt;=', context_today().strftime('%Y-%m-%d 23:59:59'))]"/>
                 <separator/>
-                <group expand="0" string="Group By">
+                <group>
                     <filter string="Account" name="group_account" context="{'group_by': 'wa_account_id'}"/>
                     <filter string="Type" name="group_type" context="{'group_by': 'message_type'}"/>
                     <filter string="Content Type" name="group_content" context="{'group_by': 'content_type'}"/>

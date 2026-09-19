@@ -55,8 +55,6 @@ class ResPartner(models.Model):
             try:
                 # Update individual chat channels
                 numbers = []
-                if partner.mobile:
-                    numbers.append(partner.mobile.replace('+', ''))
                 if partner.phone:
                     numbers.append(partner.phone.replace('+', ''))
                 
@@ -88,7 +86,7 @@ class ResPartner(models.Model):
         """Open WhatsApp composer"""
         self.ensure_one()
         
-        if not self.mobile and not self.phone:
+        if not self.phone:
             return {
                 'type': 'ir.actions.client',
                 'tag': 'display_notification',
@@ -109,7 +107,7 @@ class ResPartner(models.Model):
             'context': {
                 'default_res_model': 'res.partner',
                 'default_res_id': self.id,
-                'default_mobile_number': self.mobile or self.phone,
+                'default_mobile_number': self.phone,
                 'default_wa_account_id': self.wa_account_id.id if self.wa_account_id else False,
             }
         }
@@ -119,8 +117,6 @@ class ResPartner(models.Model):
         self.ensure_one()
         
         numbers = []
-        if self.mobile:
-            numbers.append(self.mobile)
         if self.phone:
             numbers.append(self.phone)
         
@@ -130,7 +126,7 @@ class ResPartner(models.Model):
             'res_model': 'waha.message',
             'view_mode': 'list,form',
             'domain': [('mobile_number', 'in', numbers)],
-            'context': {'default_mobile_number': self.mobile or self.phone}
+            'context': {'default_mobile_number': self.phone}
         }
 
     def action_get_whatsapp_info(self):
@@ -140,7 +136,7 @@ class ResPartner(models.Model):
         import logging
         _logger = logging.getLogger(__name__)
         
-        phone = self.mobile or self.phone
+        phone = self.phone
         if not phone:
             return {
                 'type': 'ir.actions.client',
@@ -270,7 +266,7 @@ class ResPartner(models.Model):
             from odoo.addons.waha.tools.waha_api import WahaApi
             
             # Extract phone number
-            phone = self.mobile or self.phone
+            phone = self.phone
             if not phone:
                 _logger.warning('Partner %s has no phone number for WAHA enrichment', self.id)
                 return
@@ -307,10 +303,10 @@ class ResPartner(models.Model):
             if update_vals:
                 self.write(update_vals)
                 _logger.info('Enriched partner %s (mobile: %s) with WAHA data: %s', 
-                           self.id, self.mobile, update_vals)
+                            self.id, self.phone, update_vals)
             else:
                 _logger.debug('No new data to enrich for partner %s (mobile: %s)', 
-                            self.id, self.mobile)
+                           self.id, self.phone)
             
         except Exception as e:
             # Log but don't fail - enrichment is best-effort

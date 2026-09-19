@@ -99,7 +99,7 @@
                 <filter string="Active" name="active" domain="[('active', '=', True)]"/>
                 <filter string="Archived" name="inactive" domain="[('active', '=', False)]"/>
                 
-                <group expand="0" string="Group By">
+                <group>
                     <filter string="Account" name="group_by_account" context="{'group_by': 'wa_account_id'}"/>
                     <filter string="Business" name="group_by_business" context="{'group_by': 'is_business'}"/>
                 </group>

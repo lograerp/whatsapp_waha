@@ -163,7 +163,7 @@
                 <filter string="Draft" name="draft" domain="[('status', '=', 'draft')]"/>
                 <separator/>
                 <filter string="Archived" name="archived" domain="[('active', '=', False)]"/>
-                <group expand="0" string="Group By">
+                <group>
                     <filter string="Account" name="group_account" context="{'group_by': 'wa_account_id'}"/>
                     <filter string="Status" name="group_status" context="{'group_by': 'status'}"/>
                     <filter string="Model" name="group_model" context="{'group_by': 'model_id'}"/>

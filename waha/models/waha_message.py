@@ -1460,7 +1460,7 @@ class WahaMessage(models.Model):
             ('wa_account_id', '=', channel.whatsapp_account_id.id)
         ], limit=1)
         
-        sender_phone = waha_partner.phone_number if waha_partner else partner.mobile or partner.phone
+        sender_phone = waha_partner.phone_number if waha_partner else partner.phone
         if sender_phone:
             sender_phone = sender_phone.replace('+', '').replace(' ', '').replace('-', '')
         

@@ -79,7 +79,7 @@ class MailThread(models.AbstractModel):
                         ('wa_account_id', '=', wa_account.id)
                     ], limit=1)
                     
-                    sender_phone = waha_partner.phone_number if waha_partner else partner.mobile or partner.phone
+                    sender_phone = waha_partner.phone_number if waha_partner else partner.phone
                     if sender_phone:
                         sender_phone = sender_phone.replace('+', '').replace(' ', '').replace('-', '')
                     

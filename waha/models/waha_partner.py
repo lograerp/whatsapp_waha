@@ -46,7 +46,7 @@ class WahaPartner(models.Model):
     )
     
     phone_number = fields.Char(
-        related='partner_id.mobile',
+        related='partner_id.phone',
         string="Phone Number",
         readonly=True,
         store=True,
@@ -106,7 +106,7 @@ class WahaPartner(models.Model):
     # COMPUTED FIELDS - LID/PHONE RELATIONSHIP
     # ============================================================
     
-    @api.depends('partner_id.mobile', 'partner_id.phone', 'wa_account_id')
+    @api.depends('partner_id.phone', 'wa_account_id')
     def _compute_lid(self):
         """
         Auto-compute LID from phone_number using WAHA API
@@ -147,7 +147,7 @@ class WahaPartner(models.Model):
         """
         When LID is manually set, try to update partner phone
         """
-        if self.lid and not self.partner_id.mobile and self.wa_account_id:
+        if self.lid and not self.partner_id.phone and self.wa_account_id:
             try:
                 from odoo.addons.waha.tools.waha_api import WahaApi
                 api = WahaApi(self.wa_account_id)
@@ -158,7 +158,7 @@ class WahaPartner(models.Model):
                 if result and result.get('pn'):
                     phone = result['pn']
                     _logger.info('Auto-fetched phone for LID %s: %s', self.lid, phone)
-                    self.partner_id.mobile = f"+{phone}"
+                    self.partner_id.phone = f"+{phone}"
                     
             except Exception as e:
                 _logger.warning('Failed to fetch phone for LID %s: %s', 
@@ -239,9 +239,9 @@ class WahaPartner(models.Model):
             if waha_partner:
                 _logger.info('Found waha.partner by LID %s: %s', lid, waha_partner.id)
                 # Update partner phone if we have it and it's missing
-                if normalized_phone and not waha_partner.partner_id.mobile:
+                if normalized_phone and not waha_partner.partner_id.phone:
                     _logger.info('Updating partner %s with phone %s', waha_partner.partner_id.id, normalized_phone)
-                    waha_partner.partner_id.sudo().write({'mobile': f"+{normalized_phone}"})
+                    waha_partner.partner_id.sudo().write({'phone': f"+{normalized_phone}"})
                 return waha_partner
         
         # 2. Try to find by phone number
@@ -331,7 +331,7 @@ class WahaPartner(models.Model):
         if normalized_phone:
             partner = self.env['res.partner'].sudo().search([
                 '|',
-                ('mobile', 'ilike', normalized_phone),
+                ('phone', 'ilike', normalized_phone),
                 ('phone', 'ilike', normalized_phone),
             ], limit=1)
             
@@ -343,7 +343,7 @@ class WahaPartner(models.Model):
             partner_vals = {'name': contact_name}
             
             if normalized_phone:
-                partner_vals['mobile'] = f"+{normalized_phone}"
+                partner_vals['phone'] = f"+{normalized_phone}"
                 partner_vals['phone'] = f"+{normalized_phone}"
             
             if contact_image:
