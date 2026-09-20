@@ -10,7 +10,7 @@ _logger = logging.getLogger(__name__)
 class MailMessage(models.Model):
     _inherit = 'mail.message'
 
-    def _to_store(self, store: Store, /, *, fields=None, format_reply=True, msg_vals=None,
+    def _to_store(self, store: Store, fields=None, *, format_reply=True, msg_vals=None,
                   for_current_user=False, add_followers=False, followers=None):
         super()._to_store(
             store, fields=fields, format_reply=format_reply, msg_vals=msg_vals,
