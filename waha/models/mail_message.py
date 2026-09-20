@@ -31,4 +31,4 @@ class MailMessage(models.Model):
         for message in self:
             waha_state = state_by_mail_id.get(message.id)
             if waha_state:
-                store.add(message, {'waha_delivery_state': waha_state})
+                store.add_records_fields(message, {'waha_delivery_state': waha_state})
