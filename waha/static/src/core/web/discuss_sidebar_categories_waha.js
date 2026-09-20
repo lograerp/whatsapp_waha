@@ -1,8 +1,8 @@
 /* @odoo-module */
 
-import { discussSidebarCategoriesRegistry } from "@mail/discuss/core/web/discuss_sidebar_categories";
+import { discussSidebarChannelIndicatorsRegistry } from "@mail/discuss/core/public_web/discuss_sidebar_categories";
 
-discussSidebarCategoriesRegistry.add(
+discussSidebarChannelIndicatorsRegistry.add(
     "waha_whatsapp",
     {
         predicate: (store) => store.discuss.waha_whatsapp.threads.some((thread) => thread?.is_pinned),

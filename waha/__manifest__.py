@@ -46,6 +46,7 @@
             'waha/static/src/core/public_web/discuss_app_model_patch.js',
             'waha/static/src/core/public_web/thread_model_patch.js',
             'waha/static/src/core/web/discuss_app_category_model_patch.js',
+            'waha/static/src/core/web/discuss_sidebar_categories_waha.js',
             'waha/static/src/message/waha_message_status.xml',
             'waha/static/src/message/waha_message_status.js',
             'waha/static/src/message/waha_message_patch.js',
