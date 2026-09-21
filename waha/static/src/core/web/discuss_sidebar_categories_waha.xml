@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates xml:space="preserve">
+    <t t-name="waha.WahaDiscussSidebarChannelIndicator">
+        <i
+            t-if="props.thread.channel_type === 'waha'"
+            class="fa fa-whatsapp text-success"
+            title="WhatsApp"
+            aria-label="WhatsApp"
+        />
+    </t>
+</templates>
