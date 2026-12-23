@@ -2,7 +2,8 @@
 
 from unittest.mock import patch, MagicMock
 
-from odoo.exceptions import UserError
+from odoo.exceptions import AccessError, UserError
+from odoo.tests import new_test_user
 from .common import WahaTestCommon
 
 _MSG_API = 'odoo.addons.waha.models.waha_message.WahaApi'
@@ -633,3 +634,72 @@ class TestDiscussMessagePostBridge(WahaTestCommon):
 
         self.assertFalse(repaired)
         self.assertFalse(parent_waha.mail_message_id)
+
+
+class TestNotSentIsShown(WahaTestCommon):
+    """What is not going to WhatsApp must not look as sent in Discuss."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.agent = new_test_user(cls.env, 'waha_agent', groups='waha.group_waha_user')
+        cls.outsider = new_test_user(cls.env, 'waha_outsider', groups='base.group_user')
+
+    def _post(self, user, chat_id='5491112345678@c.us', **vals):
+        channel = self.env['discuss.channel'].search([('wa_chat_id', '=', chat_id)]) \
+            or self.make_waha_channel(chat_id)
+        channel.write({'channel_partner_ids': [(4, user.partner_id.id)], **vals})
+        before = len(channel.message_ids)
+        try:
+            return channel.with_user(user).with_context(lang=user.lang).message_post(body='Hi', message_type='comment')
+        finally:
+            self.posted = len(channel.message_ids) - before
+
+    def test_user_with_permission_sends(self):
+        with patch(_MSG_API) as MockApi, patch(_PARTNER_API):
+            MockApi.return_value.send_text.return_value = {'id': 'agent_1'}
+            mail_message = self._post(self.agent)
+            self.send_pending()
+        message = self.env['waha.message'].search([('mail_message_id', '=', mail_message.id)])
+        self.assertEqual((message.state, message.msg_uid), ('sent', 'agent_1'))
+        self.assertEqual(message.raw_sender_phone, '5491112345678')
+
+    def test_user_without_permission_gets_an_error(self):
+        with self.assertRaises(AccessError):
+            self._post(self.outsider)
+        self.assertEqual(self.posted, 0)
+
+    def test_disconnected_account_gets_an_error(self):
+        self.account.status = 'disconnected'
+        with self.assertRaises(UserError):
+            self._post(self.agent)
+        self.assertEqual(self.posted, 0)
+
+    def test_archived_account_never_sends(self):
+        self.account.active = False
+        with self.assertRaises(UserError):
+            self._post(self.agent)
+        with patch(_MSG_API) as MockApi:
+            self.env['waha.message'].create({
+                'wa_account_id': self.account.id, 'body': 'x', 'message_type': 'outbound',
+                'state': 'outgoing', 'raw_chat_id': '5491112345678@c.us',
+            })
+            self.send_pending()
+        MockApi.return_value.send_text.assert_not_called()
+
+    def test_group_gets_an_error(self):
+        with self.assertRaises(UserError):
+            self._post(self.agent, chat_id='120363000009@g.us')
+        self.assertEqual(self.posted, 0)
+
+    def test_error_is_translated(self):
+        self.env['res.lang']._activate_lang('es_AR')
+        self.env['ir.module.module']._load_module_terms(['waha'], ['es_AR'])
+        self.outsider.lang = 'es_AR'
+        with self.assertRaisesRegex(AccessError, 'no tenés permiso'):
+            self._post(self.outsider.with_context(lang='es_AR'))
+
+    def test_notifications_are_not_blocked(self):
+        self.account.status = 'disconnected'
+        channel = self.make_waha_channel('5491112340000@c.us')
+        self.assertTrue(channel.message_post(body='System note'))

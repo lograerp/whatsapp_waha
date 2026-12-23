@@ -821,6 +821,7 @@ class WahaMessage(models.Model):
             # Never re-send messages that came in from a physical device
             and not self.sent_from_device
             and self.discuss_channel_id
+            and self.wa_account_id.active
             and self.wa_account_id.status == 'connected'
         )
 

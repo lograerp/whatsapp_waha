@@ -1,0 +1,51 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: Odoo Server 19.0\n"
+"Language: es\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#. module: waha
+#. odoo-python
+#: code:addons/waha/models/mail_thread.py:0
+msgid "The message was not sent: you do not have permission to write by WhatsApp. Ask an administrator for the WAHA user permission."
+msgstr "El mensaje no se envió: no tenés permiso para escribir por WhatsApp. Pedile a un administrador el permiso de usuario de WAHA."
+
+#. module: waha
+#. odoo-python
+#: code:addons/waha/models/mail_thread.py:0
+msgid "The message was not sent: this chat has no WhatsApp account."
+msgstr "El mensaje no se envió: este chat no tiene una cuenta de WhatsApp."
+
+#. module: waha
+#. odoo-python
+#: code:addons/waha/models/mail_thread.py:0
+#: code:addons/waha/wizard/waha_composer.py:0
+msgid "The message was not sent: the WhatsApp account \"%s\" is not connected."
+msgstr "El mensaje no se envió: la cuenta de WhatsApp \"%s\" no está conectada."
+
+#. module: waha
+#. odoo-python
+#: code:addons/waha/models/mail_thread.py:0
+msgid "The message was not sent: writing to WhatsApp groups is not supported yet."
+msgstr "El mensaje no se envió: todavía no se puede escribir en grupos de WhatsApp."
+
+#. module: waha
+#. odoo-python
+#: code:addons/waha/wizard/waha_composer.py:0
+msgid "The WhatsApp message is being sent"
+msgstr "El mensaje de WhatsApp se está enviando"
+
+#. module: waha
+#. odoo-python
+#: code:addons/waha/models/waha_message.py:0
+msgid "The delivery was not confirmed. Check WhatsApp before retrying."
+msgstr "No se confirmó el envío. Revisá WhatsApp antes de reintentar."
+
+#. module: waha
+#. odoo-python
+#: code:addons/waha/models/waha_message.py:0
+msgid "The message has no text or attachments"
+msgstr "El mensaje no tiene texto ni adjuntos"
