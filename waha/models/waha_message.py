@@ -126,7 +126,7 @@ class WahaMessage(models.Model):
     - Store message content and metadata
     - Send messages through WAHA API
     - Update message status (sent, delivered, read, failed)
-    - Create discuss.message entries in channels
+    - Post in the Discuss channel (mail.message) what arrives from WhatsApp
     - Handle message attachments (media)
     - Link to discuss.channel and res.partner
     
@@ -150,7 +150,7 @@ class WahaMessage(models.Model):
         store=True,
         readonly=False,
         index=True,
-        help="Unique message identifier from WAHA (auto-sent if missing)"
+        help="Message identifier given by WAHA. Empty until WAHA accepts the message."
     )
     
     wa_account_id = fields.Many2one(
@@ -210,12 +210,12 @@ class WahaMessage(models.Model):
     
     raw_sender_lid = fields.Char(
         string="Raw Sender LID",
-        help="Sender's WhatsApp LID (Long ID)"
+        help="WhatsApp LID (identifier that hides the phone number) of the other party: the sender if inbound, the recipient if outbound"
     )
     
     raw_sender_phone = fields.Char(
         string="Raw Sender Phone",
-        help="Sender's phone number (normalized, no symbols)"
+        help="Phone number, digits only, of the other party: the sender if inbound, the recipient if outbound. Empty when writing to a group from Odoo."
     )
     
     # Links to other models (computed automatically)
@@ -238,7 +238,7 @@ class WahaMessage(models.Model):
         readonly=False,
         ondelete='set null',
         index=True,
-        help="WAHA partner record who sent/received this message"
+        help="WhatsApp contact who sent or received this message (empty when writing to a group from Odoo)"
     )
     
     partner_id = fields.Many2one(
@@ -257,7 +257,7 @@ class WahaMessage(models.Model):
         store=True,
         readonly=False,
         ondelete='set null',
-        help="Linked message in Discuss channel (auto-created)"
+        help="Message shown in the Discuss channel. Created for what arrives from WhatsApp; what is written in Discuss is already linked."
     )
     
     # Reply handling
@@ -326,6 +326,8 @@ class WahaMessage(models.Model):
 
     active = fields.Boolean(default=True)
 
+    # Odoo 19 ignores _sql_constraints (it needs models.Constraint): this rule
+    # does NOT exist in the database.
     _sql_constraints = [
         ('unique_msg_uid',
          'unique(msg_uid, wa_account_id)',
@@ -335,10 +337,9 @@ class WahaMessage(models.Model):
     @api.constrains('discuss_channel_id', 'mail_message_id')
     def _check_chat_channel_consistency(self):
         """
-        Ensure all messages from the same chat are in the same discuss channel
+        The Discuss message must be in the channel of its waha.message.
         
-        This prevents data inconsistency where messages from one WhatsApp chat
-        could end up in different discuss channels.
+        It does not prevent a chat from having two channels.
         """
         for message in self:
             if not message.discuss_channel_id or not message.mail_message_id:
@@ -496,7 +497,8 @@ class WahaMessage(models.Model):
             _logger.info('Auto-creating waha.partner (LID=%s, phone=%s)', 
                         message.raw_sender_lid, message.raw_sender_phone)
             
-            # For group messages, don't auto-enrich (too slow and can fail)
+            # In groups, skip looking up the missing LID/phone before searching.
+            # If the contact has to be created, WAHA is queried anyway.
             auto_enrich = '@g.us' not in str(message.raw_chat_id)
             
             waha_partner = self.env['waha.partner'].find_or_create_by_lid_or_phone(
@@ -519,14 +521,15 @@ class WahaMessage(models.Model):
         """
         Auto-compute discuss message relationship
         
-        Creates mail.message in the discuss channel if:
-        - discuss_channel_id exists
-        - waha_partner_id exists (message author)
+        Posts the message in the Discuss channel, or links the one that is
+        already there, if:
+        - discuss_channel_id and waha_partner_id exist
         - No mail_message_id exists yet
+        - It is inbound, or the context has allow_outbound_discuss_sync (sent
+          from the phone, or imported). Other outbound messages are not posted:
+          those sent with the composer do not appear in Discuss.
         
-        All messages from the same chat land in the same channel by design:
-        the channel is resolved from the WhatsApp chat id (raw_chat_id), and the
-        same channel instance is reused for every message of that chat.
+        The post uses skip_whatsapp_send, so it is not sent back to WhatsApp.
         """
         for message in self:
             # Skip if already has mail_message_id (ORM cache check)
@@ -709,8 +712,7 @@ class WahaMessage(models.Model):
         This is intentionally lookup-only: it never creates a Discuss message.
         Used to:
         - Repair historical outbound records whose mail_message_id was not linked.
-        - Handle the API-send race condition where Odoo's transaction commits just
-          before the webhook creates a waha.message.
+        - Avoid posting again a message that is already in the channel (resync).
 
         The search is intentionally strict:
         - Only matches within a 30-second window of the WhatsApp timestamp.
@@ -1019,10 +1021,8 @@ class WahaMessage(models.Model):
 
     def create_discuss_message(self, discuss_channel=None, author_partner=None):
         """
-        Trigger creation of discuss message (now handled by computed field)
-        
-        This is now mostly a convenience method since mail_message_id
-        is computed automatically. Just triggers recomputation.
+        Recompute mail_message_id. Not called by this module: create() already
+        does it.
         
         Args:
             discuss_channel: Optional, ignored. Always uses discuss_channel_id
@@ -1092,8 +1092,9 @@ class WahaMessage(models.Model):
         """
         Download and attach media from WAHA payload
         
-        Simplified approach: if hasMedia=True, download from URL
-        Same procedure for all media types (image, video, audio, document)
+        Downloads media.url, the same way for every type. It keeps two
+        attachments: one in the waha.message and one in the Discuss message,
+        so it needs mail_message_id.
         
         Args:
             payload: WAHA payload with media info
@@ -1468,7 +1469,11 @@ class WahaMessage(models.Model):
     @api.model
     def send_message(self, channel, partner, body, reply_to=None, attachments=None, mail_message_id=None):
         """
-        Send a new outbound WhatsApp message
+        Create an outbound message, sent after the commit.
+        
+        Not called by this module: Discuss uses mail_thread.message_post and the
+        composer creates the waha.message. Without mail_message_id the message
+        is not shown in Discuss.
         
         Args:
             channel: discuss.channel record (WhatsApp channel)
@@ -1476,7 +1481,7 @@ class WahaMessage(models.Model):
             body: Message text
             reply_to: waha.message to reply to (optional)
             attachments: ir.attachment records (optional)
-            mail_message_id: mail.message ID to link (optional, prevents auto-creation)
+            mail_message_id: mail.message ID to link (optional)
             
         Returns:
             waha.message record
@@ -1503,7 +1508,7 @@ class WahaMessage(models.Model):
             'raw_sender_phone': sender_phone,
         }
         
-        # Link to existing mail.message if provided (prevents auto-creation)
+        # Link to existing mail.message if provided
         if mail_message_id:
             vals['mail_message_id'] = mail_message_id
         
@@ -1578,7 +1583,11 @@ class WahaMessage(models.Model):
     # ============================================================
     
     def action_retry_send(self):
-        """Retry sending failed messages"""
+        """Queue failed messages again.
+
+        The customer gets a repeated message if WAHA had accepted the first
+        one: when the delivery was not confirmed, check WhatsApp first.
+        """
         for message in self:
             if message.state != 'error' or message.message_type != 'outbound':
                 continue

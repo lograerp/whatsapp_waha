@@ -104,7 +104,10 @@ class WahaApi:
     # ============================================================
 
     def start_session(self):
-        """Start a new WAHA session"""
+        """Start the session, creating it if it does not exist.
+
+        It does not configure the webhook: that is done in WAHA.
+        """
         # First, try to get existing session
         try:
             session_info = self._make_request('GET', f'/api/sessions/{self.session_name}')
@@ -135,7 +138,7 @@ class WahaApi:
         return self._make_request('GET', f'/api/sessions/{self.session_name}')
 
     def stop_session(self):
-        """Stop/delete session"""
+        """Delete the session in WAHA (not only stop it)."""
         return self._make_request('DELETE', f'/api/sessions/{self.session_name}')
 
     def get_qr_code(self):
@@ -159,7 +162,7 @@ class WahaApi:
         Args:
             chat_id: WhatsApp chat ID (e.g., "1234567890@c.us")
             text: Message text (max 4096 characters for WhatsApp)
-            reply_to: Optional message UID to reply to (helps establish context)
+            reply_to: Optional id of the message to quote
             
         Raises:
             ValueError: If text is empty or too long
@@ -181,7 +184,7 @@ class WahaApi:
             'text': text
         }
         
-        # Add reply_to if provided - this helps establish context in the chat
+        # Quote the original message
         if reply_to:
             data['reply_to'] = reply_to
             _logger.debug('Replying to message: %s', reply_to)
@@ -393,7 +396,7 @@ class WahaApi:
     # ============================================================
 
     def set_webhook(self, webhook_url):
-        """Configure webhook URL for this session"""
+        """Configure webhook URL for this session. Not called by this module."""
         return self._make_request('POST', f'/api/sessions/{self.session_name}/webhook', data={
             'url': webhook_url
         })
@@ -565,7 +568,7 @@ class WahaApi:
     
     def get_phone_by_lid(self, lid):
         """
-        Get phone number from LID (Long ID)
+        Get phone number from LID
         
         Args:
             lid: WhatsApp LID (e.g., 123123%40lid)
@@ -586,7 +589,7 @@ class WahaApi:
     
     def get_lid_by_phone(self, phone_number):
         """
-        Get LID (Long ID) from phone number
+        Get LID from phone number
         
         Args:
             phone_number: Phone number (e.g., 123123)

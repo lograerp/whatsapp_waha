@@ -188,6 +188,8 @@ class WahaTemplateVariable(models.Model):
     demo_value = fields.Char('Demo Value', 
                              help='Value shown in preview')
 
+    # Odoo 19 ignores _sql_constraints (it needs models.Constraint): this rule
+    # does NOT exist in the database.
     _sql_constraints = [
         ('name_template_unique', 'unique(name, template_id)',
          'Variable name must be unique per template!')

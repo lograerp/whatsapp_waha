@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <odoo>
-    <!-- Cron to check WAHA connection status -->
+    <!-- Checks the connection and flags as failed the sends never confirmed.
+         No noupdate: updating the module activates it again. -->
     <record id="ir_cron_waha_check_status" model="ir.cron">
         <field name="name">WAHA: Check Connection Status</field>
         <field name="model_id" ref="model_waha_account"/>

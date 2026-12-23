@@ -17,9 +17,8 @@ class WahaPartner(models.Model):
     Responsibilities:
     - Find or create res.partner records for WhatsApp contacts
     - Enrich partner data from WAHA (name, avatar, status, business info)
-    - Validate and normalize phone numbers
-    - Track WhatsApp-specific contact metadata
-    - Maintain bidirectional linking between phone numbers and partners
+    - Normalize phone numbers
+    - Relate the phone number and the LID of the same contact
     """
     _name = 'waha.partner'
     _description = 'WhatsApp Contact Information'
@@ -52,7 +51,7 @@ class WahaPartner(models.Model):
         string="Phone Number",
         readonly=True,
         store=True,
-        help="Phone number from partner (E.164 format)"
+        help="Phone of the contact, as written there"
     )
     
     lid = fields.Char(
@@ -61,7 +60,7 @@ class WahaPartner(models.Model):
         store=True,
         readonly=False,
         index=True,
-        help="WhatsApp Long ID (LID) - unique identifier"
+        help="WhatsApp LID: identifier that hides the phone number"
     )
     
     wa_contact_id = fields.Char(
@@ -98,6 +97,8 @@ class WahaPartner(models.Model):
     
     active = fields.Boolean(default=True)
     
+    # Odoo 19 ignores _sql_constraints (it needs models.Constraint): this rule
+    # does NOT exist in the database.
     _sql_constraints = [
         ('unique_partner_per_account',
          'unique(partner_id, wa_account_id)',
@@ -177,7 +178,8 @@ class WahaPartner(models.Model):
             lid: WhatsApp LID
             phone: Phone number
             wa_account: waha.account record
-            auto_enrich: Whether to auto-enrich from WAHA
+            auto_enrich: Whether to look up in WAHA the missing LID or phone
+                before searching. A new contact is always completed from WAHA.
         
         Returns:
             waha.partner record (or empty recordset if invalid)
@@ -263,7 +265,7 @@ class WahaPartner(models.Model):
             lid=lid, 
             phone=normalized_phone,  # Use normalized phone
             wa_account=wa_account, 
-            auto_enrich=True  # Let it enrich with contact_info
+            auto_enrich=True  # on purpose: ignores the argument
         )
         
         # Return the waha.partner linked to the res.partner
@@ -431,7 +433,7 @@ class WahaPartner(models.Model):
         
         Args:
             phone: Phone number in any format
-            wa_account: waha.account record (for country context)
+            wa_account: not used; the country is the current company's
             
         Returns:
             Normalized phone number string or False
@@ -550,7 +552,7 @@ class WahaPartner(models.Model):
         """
         Extract best available name from WAHA contact info
         
-        Priority: name > pushname > verifiedName > phone
+        Priority: name > pushname > verifiedName. None if there is none.
         """
         return (
             contact_info.get('name') or
@@ -749,8 +751,8 @@ class WahaPartner(models.Model):
             try:
                 api = WahaApi(record.wa_account_id)
                 
-                # Use LID if available, otherwise phone
-                identifier = record.lid if record.lid else False # We require LID or phone to fetch contact ID
+                # Only by LID: contacts with just a phone number are counted as failed
+                identifier = record.lid if record.lid else False
                 
                 if not identifier:
                     _logger.warning('No identifier (LID/phone) for waha.partner %s', record.id)

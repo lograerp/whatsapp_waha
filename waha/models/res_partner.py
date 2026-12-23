@@ -17,7 +17,7 @@ class ResPartner(models.Model):
     wa_chat_id = fields.Char(
         string='WhatsApp Chat ID',
         help='Chat ID in WAHA format (e.g., 11932090237110@lid, 11932090237110@c.us, 123456@g.us). '
-             'Automatically populated from the first received message.'
+             'Not filled by the module: the chat is found by its Discuss channel.'
     )
     
     wa_group_ids = fields.Many2many(
@@ -26,7 +26,7 @@ class ResPartner(models.Model):
         'partner_id',
         'group_id',
         string='WhatsApp Groups',
-        help='WhatsApp groups this partner belongs to'
+        help='Old data, not filled by the module'
     )
     
     # Statistics
@@ -52,7 +52,10 @@ class ResPartner(models.Model):
         return result
 
     def _update_whatsapp_channels(self):
-        """Update discuss.channel names based on partner changes"""
+        """Rename the channels of versions before 2.0 ("WhatsApp: name").
+
+        It does not match current channels (type waha), which keep their name.
+        """
         for partner in self:
             try:
                 # Update individual chat channels

@@ -22,8 +22,9 @@ class WahaWebhookController(http.Controller):
         Webhook endpoint for WAHA events
         
         WAHA sends webhooks for:
-        - message: New incoming message
-        - message.ack: Message acknowledgment (sent, delivered, read)
+        - message: message received
+        - message.any: any message, also those sent from Odoo or from the phone
+        - message.ack: delivery progress of a sent message (sent, delivered, read)
         - session.status: Session status change
         """
         # Errors are NOT turned into a 200 answer: Odoo rolls back and answers
@@ -114,10 +115,11 @@ class WahaWebhookController(http.Controller):
 
     def _handle_incoming_message(self, data):
         """
-        Handle incoming message webhook
+        Record a message reported by WAHA, received or sent (fromMe).
         
-        Creates waha.message from WAHA webhook payload.
-        Orchestrates the creation of message, chat, and partner records.
+        Creates the waha.message and, if missing, its contact and Discuss
+        channel. Nothing is created for the echo of a message sent by Odoo.
+        Call it through _process_message_event, which takes the locks.
         """
         payload = data.get('payload', {})
         session_name = data.get('session')
@@ -248,8 +250,8 @@ class WahaWebhookController(http.Controller):
             'raw_payload': valid_payload,
         }
 
-        # Mark messages sent from a physical device (not via the WAHA API from Odoo).
-        # These are stored for visibility only and must never be re-sent.
+        # Everything not sent through the API counts as sent from the phone.
+        # Stored for visibility only: it must never be re-sent.
         if context['from_me']:
             vals['sent_from_device'] = (payload.get('source', '') != 'api')
         
@@ -303,13 +305,12 @@ class WahaWebhookController(http.Controller):
                    channel.channel_type,
                    len(channel.channel_partner_ids))
         
-        # Only create discuss.message for INBOUND messages
-        # Outbound messages already have mail_message_id from _compute_mail_message_id
+        # In both directions create() already posted the message in Discuss
+        # (_compute_mail_message_id). From here on it is only logged.
         if not context['from_me']:
             if not partner:
                 _logger.warning('No partner for inbound message %s', message.id)
             
-            # Create discuss.message in channel (auto-computed)
             discuss_channel = channel
             if discuss_channel and message.mail_message_id:
                 _logger.info('Discuss message auto-created: %s', message.mail_message_id.id)
@@ -318,7 +319,7 @@ class WahaWebhookController(http.Controller):
         else:
             _logger.info('Skipping discuss.message for outbound message (already exists)')
         
-        # Process media attachments - now delegated to waha.message
+        # Download the media, if any (needs the Discuss message to exist)
         message.process_payload_media()
         
         # Update channel activity
@@ -504,7 +505,7 @@ class WahaWebhookController(http.Controller):
             return
         
         # Delegate to waha.message.update_status_from_webhook
-        # Historical duplicates share the id: keep all of them in step.
+        # Old duplicates (before 19.0.2.2) share the id: keep all in step.
         for message in messages:
             message.update_status_from_webhook(payload)
 
