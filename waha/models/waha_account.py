@@ -101,7 +101,7 @@ class WahaAccount(models.Model):
         domain=[('share', '=', False)],
         required=True,
         tracking=True,
-        help="Users to notify when a message is received"
+        help="Internal users added to the chats of this account when each chat is created"
     )
 
     account_partner_id = fields.Many2one(
@@ -130,6 +130,8 @@ class WahaAccount(models.Model):
         compute='_compute_templates_count'
     )
 
+    # Odoo 19 ignores _sql_constraints (it needs models.Constraint): this rule
+    # does NOT exist in the database.
     _sql_constraints = [
         ('phone_uid_unique', 'unique(phone_uid)',
          "The same phone number ID already exists"),
@@ -404,7 +406,7 @@ class WahaAccount(models.Model):
             raise UserError(_("Error refreshing status: %s") % str(e))
 
     def action_disconnect(self):
-        """Disconnect WAHA session"""
+        """Delete the session in WAHA. Connecting again needs a new QR scan."""
         self.ensure_one()
         try:
             api = WahaApi(self)
@@ -516,10 +518,8 @@ class WahaAccount(models.Model):
         """
         Fetch recent chats and recent messages from each chat, persist to DB
         
-        Compatible with refactored architecture:
-        - Uses discuss.channel.find_or_create_wa() for chats
-        - Creates messages with raw_chat_id and raw_sender_phone
-        - Auto-compute handles all relationships automatically
+        Skips the messages already recorded. Creating a message posts it in
+        Discuss and creates its contact if missing.
         """
         self.ensure_one()
         
@@ -577,11 +577,11 @@ class WahaAccount(models.Model):
                     
                     _logger.info('Processing chat %d/%d: %s (group=%s)', idx, len(chats), chat_name, is_group)
                     
-                    # Use discuss.channel.find_or_create_wa (handles groups, channels, partners)
+                    # Contact or group; it does not create the contact
                     channel = self.env['discuss.channel'].find_or_create_wa(
                         wa_account=self,
                         chat_id=chat_id,
-                        partner=None  # Will auto-create if needed
+                        partner=None  # a new 1-1 channel is named after the chat id
                     )
                     
                     if channel:
@@ -809,9 +809,7 @@ class WahaAccount(models.Model):
 
     def button_sync_waha_templates(self):
         """
-        Sync templates from WAHA
-        Note: WAHA doesn't have template approval system like WhatsApp Business API
-        Templates are created locally in Odoo
+        Only shows a notice: WAHA has no templates, they are created in Odoo.
         """
         self.ensure_one()
         return {
@@ -832,7 +830,8 @@ class WahaAccount(models.Model):
 
     def _send_waha_message(self, number, message_type='text', **kwargs):
         """
-        Send message through WAHA API
+        Old send method, not used by this module. It sends inside the
+        transaction, so Odoo may repeat it: use waha.message instead.
         
         Args:
             number: Phone number (can be with or without +)
@@ -1000,7 +999,7 @@ class WahaAccount(models.Model):
 
     @api.model
     def _cron_check_connection_status(self):
-        """Cron job to check connection status of all accounts
+        """Check the accounts and flag as failed the sends never confirmed.
 
         Accounts in error, and those that were connected before, are checked
         too: otherwise a passing failure leaves them disconnected for good.
@@ -1021,12 +1020,13 @@ class WahaAccount(models.Model):
         self.env['waha.message']._cron_flag_unconfirmed()
 
     # ============================================================
-    # NEW REFACTORED SEND METHOD (for waha_message.send_to_waha)
+    # OLD SEND METHOD (not used: waha.message._send_to_waha does the sending)
     # ============================================================
 
     def _send_waha_message_new(self, chat_id, text, reply_to_msg_uid=None):
         """
-        Simplified message send for refactored waha_message flow
+        Not used by this module. It sends inside the transaction, so Odoo may
+        repeat it: use waha.message instead.
         
         Args:
             chat_id: WAHA chat ID (e.g., "11932090237110@c.us")

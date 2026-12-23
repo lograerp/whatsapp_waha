@@ -30,7 +30,7 @@ class DiscussChannel(models.Model):
     whatsapp_group_id = fields.Many2one(
         'waha.group',
         string='WhatsApp Group',
-        help='Associated WhatsApp group (if this is a group channel)',
+        help='Old link, not filled by the module. A channel is a group when its chat ID ends in @g.us.',
         ondelete='set null'
     )
 
@@ -54,7 +54,12 @@ class DiscussChannel(models.Model):
 
     @api.model
     def find_or_create_wa(self, wa_account, chat_id, partner=None):
-        """Get or create the WhatsApp discuss.channel for a WAHA chat id."""
+        """Get or create the WhatsApp discuss.channel for a WAHA chat id.
+
+        Works for contacts (@c.us, @lid) and groups (@g.us). Nothing in the
+        database prevents two channels for the same chat: two different first
+        messages processed at once can still create both.
+        """
         channel = self.sudo().search([
             ('is_whatsapp', '=', True),
             ('wa_chat_id', '=', chat_id),
@@ -132,7 +137,11 @@ class DiscussChannel(models.Model):
                          len(new_members), self.id)
 
     def _sync_wa_group_participants(self, participants_data):
-        """Replace group participants from WAHA participant dicts."""
+        """Replace the channel members with the group participants.
+
+        Adds the group's external contacts as members and then restores the
+        internal users of the account (_sync_wa_members).
+        """
         WahaPartner = self.env['waha.partner']
 
         participant_partners = []
@@ -182,7 +191,10 @@ class DiscussChannel(models.Model):
         return len(participant_partners)
 
     def sync_wa_group_info_from_waha(self):
-        """Sync group information from WAHA (name, description, participants)."""
+        """Sync group name, description and participants from WAHA.
+
+        Not called by this module; the button only syncs the participants.
+        """
         self.ensure_one()
 
         if self.channel_type != 'waha' or '@g.us' not in (self.wa_chat_id or ''):

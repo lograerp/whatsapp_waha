@@ -96,7 +96,7 @@ class MailThread(models.AbstractModel):
         return kind if kind in ('image', 'video', 'audio') else 'document'
 
     def action_send_whatsapp(self):
-        """Open WhatsApp composer wizard"""
+        """Open the composer. Its message is not added to this record's chatter."""
         self.ensure_one()
         
         return {

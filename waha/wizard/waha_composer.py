@@ -116,8 +116,7 @@ class WahaComposer(models.TransientModel):
             chat_id=chat_id,
         )
         
-        # Prepare message data
-        # discuss_channel_id and waha_partner_id will be auto-computed from raw fields
+        # waha_partner_id is computed from the raw fields
         message_vals = {
             'wa_account_id': self.wa_account_id.id,
             'discuss_channel_id': channel.id,
@@ -125,17 +124,16 @@ class WahaComposer(models.TransientModel):
             'raw_sender_phone': normalized_phone,
             'body': clean_body,
             'message_type': 'outbound',
-            'state': 'outgoing',  # Will trigger auto-send via _compute_msg_uid
+            'state': 'outgoing',  # queued by _compute_msg_uid, sent after the commit
         }
         
         if self.wa_template_id:
             message_vals['wa_template_id'] = self.wa_template_id.id
         
-        # Create message
-        # This will auto-compute: discuss_channel_id, waha_partner_id, mail_message_id, and msg_uid (send)
+        # It is not posted in the Discuss channel (see _compute_mail_message_id)
         message = self.env['waha.message'].create(message_vals)
         
-        # Handle attachments - link them to the message
+        # Still in time: the message is sent after the commit
         if self.attachment_ids:
             self.attachment_ids.write({
                 'res_model': 'waha.message',
@@ -154,7 +152,10 @@ class WahaComposer(models.TransientModel):
         }
 
     def action_schedule_message(self):
-        """Schedule message to be sent later"""
+        """Save the message as a draft.
+
+        There is no scheduled sending: someone has to set it to "Sending".
+        """
         self.ensure_one()
         
         # Get body content (already plain text)
@@ -184,7 +185,6 @@ class WahaComposer(models.TransientModel):
         if self.wa_template_id:
             message_vals['wa_template_id'] = self.wa_template_id.id
         
-        # Create message - discuss_channel_id and waha_partner_id auto-computed
         message = self.env['waha.message'].create(message_vals)
         
         # Handle attachments
