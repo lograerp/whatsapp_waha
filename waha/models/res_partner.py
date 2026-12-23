@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+import re
+
 from odoo import api, fields, models, _
 
 
@@ -245,6 +247,20 @@ class ResPartner(models.Model):
                 }
             }
 
+    def _has_placeholder_wa_name(self):
+        """Whether the name was generated from the WhatsApp number or LID.
+
+        A name written by a user must never be replaced by the one the
+        contact chose in WhatsApp.
+        """
+        self.ensure_one()
+        name = (self.name or '').strip()
+        return (
+            not name
+            or bool(re.fullmatch(r'WhatsApp (\+?\d+(\.\.\.)?|Contact)', name))
+            or bool(re.fullmatch(r'\+?[\d\s().-]+', name))
+        )
+
     def enrich_contact_from_waha(self, account):
         """
         Enrich partner data from WAHA API (best-effort, non-blocking)
@@ -291,7 +307,7 @@ class ResPartner(models.Model):
                 contact_info.get('pushName') or
                 contact_info.get('verifiedName')
             )
-            if contact_name and contact_name != self.name:
+            if contact_name and self._has_placeholder_wa_name():
                 update_vals['name'] = contact_name
             
             # Get email if available

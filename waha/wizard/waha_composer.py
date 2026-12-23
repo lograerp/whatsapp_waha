@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 from odoo import api, fields, models, _
-from odoo.exceptions import ValidationError
+from odoo.exceptions import UserError, ValidationError
 
 
 class WahaComposer(models.TransientModel):
@@ -100,6 +100,12 @@ class WahaComposer(models.TransientModel):
         # Get body content (already plain text)
         clean_body = (self.preview_body or self.body or '').strip()
         
+        if not self.wa_account_id.active or self.wa_account_id.status != 'connected':
+            raise UserError(_(
+                'The message was not sent: the WhatsApp account "%s" is not connected.',
+                self.wa_account_id.name,
+            ))
+
         # Normalize phone number
         normalized_phone = self.mobile_number.replace('+', '').replace(' ', '').replace('-', '')
         chat_id = f"{normalized_phone}@c.us"
@@ -141,7 +147,7 @@ class WahaComposer(models.TransientModel):
             'tag': 'display_notification',
             'params': {
                 'title': _('Success'),
-                'message': _('WhatsApp message sent successfully'),
+                'message': _('The WhatsApp message is being sent'),
                 'type': 'success',
                 'sticky': False,
             }

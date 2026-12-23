@@ -1,10 +1,15 @@
 # -*- coding: utf-8 -*-
+import hmac
 import json
 import logging
-import time
-from datetime import datetime
+from contextlib import closing
+from datetime import datetime, timedelta
+
 from odoo import http, fields
 from odoo.http import request
+from odoo.sql_db import db_connect
+
+from ..models.waha_account import WAHA_MESSAGE_LOCK, WAHA_SEND_LOCK
 
 _logger = logging.getLogger(__name__)
 
@@ -21,66 +26,92 @@ class WahaWebhookController(http.Controller):
         - message.ack: Message acknowledgment (sent, delivered, read)
         - session.status: Session status change
         """
+        # Errors are NOT turned into a 200 answer: Odoo rolls back and answers
+        # 500, so the event is not reported as processed and WAHA can resend it.
+        # Serialization failures are retried by Odoo itself.
         try:
             data = json.loads(request.httprequest.data.decode('utf-8'))
-            _logger.info('WAHA Webhook received: %s', json.dumps(data, indent=2))
-            
-            session_name = data.get('session')
+        except ValueError:
+            return self._json_response({'status': 'error', 'message': 'Invalid JSON'}, status=400)
+        if not isinstance(data, dict):
+            return self._json_response({'status': 'error', 'message': 'Invalid payload'}, status=400)
 
-            # Find account by session name
-            account = request.env['waha.account'].sudo().search([
-                ('session_name', '=', session_name)
-            ], limit=1)
+        session_name = data.get('session')
+        account = request.env['waha.account'].sudo().search([
+            ('session_name', '=', session_name)
+        ], limit=1)
+        if not account:
+            _logger.warning('No account found for session: %s', session_name)
+            return self._json_response({'status': 'error', 'message': 'Session not found'})
 
-            if not account:
-                _logger.warning('No account found for session: %s', session_name)
-                return request.make_response(
-                    json.dumps({'status': 'error', 'message': 'Session not found'}),
-                    headers=[('Content-Type', 'application/json')]
-                )
+        # Verify token when configured.
+        # Priority: URL query param ?token= first, then X-Webhook-Token header.
+        if account.webhook_verify_token:
+            received = (
+                request.httprequest.args.get('token')
+                or request.httprequest.headers.get('X-Webhook-Token', '')
+            ).strip()
+            if not hmac.compare_digest(
+                received.encode(), account.webhook_verify_token.strip().encode()
+            ):
+                _logger.warning('Webhook token mismatch for session %s', session_name)
+                return self._json_response({'status': 'error', 'message': 'Invalid token'}, status=403)
 
-            # Verify token when configured.
-            # Priority: URL query param ?token= first, then X-Webhook-Token header.
-            if account.webhook_verify_token:
-                received = (
-                    request.httprequest.args.get('token')
-                    or request.httprequest.headers.get('X-Webhook-Token', '')
-                ).strip()
-                if received != account.webhook_verify_token.strip():
-                    _logger.warning(
-                        'Webhook token mismatch for session %s (received=%r)',
-                        session_name, received or '<empty>',
-                    )
-                    return request.make_response(
-                        json.dumps({'status': 'error', 'message': 'Invalid token'}),
-                        headers=[('Content-Type', 'application/json')],
-                        status=403,
-                    )
-            
-            # Process based on event type
-            event = data.get('event')
-            
-            if event in ('message', 'message.any'):
-                self._handle_incoming_message(data)
-            elif event == 'message.ack':
-                self._handle_message_ack(data)
-            elif event == 'session.status':
-                self._handle_session_status(data)
-            else:
-                _logger.info('Unhandled event type: %s', event)
-            
-            return request.make_response(
-                json.dumps({'status': 'ok'}),
-                headers=[('Content-Type', 'application/json')]
-            )
-            
-        except Exception as e:
-            _logger.exception('Error processing WAHA webhook: %s', str(e))
-            return request.make_response(
-                json.dumps({'status': 'error', 'message': str(e)}),
-                headers=[('Content-Type', 'application/json')]
-            )
-    
+        event = data.get('event')
+        payload = data.get('payload') or {}
+        _logger.info(
+            'WAHA webhook: event=%s session=%s id=%s',
+            event, session_name, payload.get('id') if isinstance(payload, dict) else None,
+        )
+
+        if event in ('message', 'message.any'):
+            self._process_message_event(account, data)
+        elif event == 'message.ack':
+            self._handle_message_ack(data)
+        elif event == 'session.status':
+            self._handle_session_status(data)
+        else:
+            _logger.info('Unhandled event type: %s', event)
+
+        return self._json_response({'status': 'ok'})
+
+    def _json_response(self, values, status=200):
+        return request.make_response(
+            json.dumps(values),
+            headers=[('Content-Type', 'application/json')],
+            status=status,
+        )
+
+    def _process_message_event(self, account, data):
+        """Handle a message event so that it cannot be recorded twice.
+
+        Odoo runs in REPEATABLE READ: a transaction never sees what others
+        commit after its first query, so searching again in the same
+        transaction is useless. Instead we wait on advisory locks taken in a
+        separate connection, and only then start a new transaction:
+
+        1. echo of a message sent through the API: wait for the sends in
+           progress on the account to commit (they hold the lock shared);
+        2. hold a lock per message id, because WAHA may deliver the same
+           message twice at once (``message`` and ``message.any``).
+        """
+        payload = data.get('payload') or {}
+        account_id = account.id
+        with closing(db_connect(request.env.cr.dbname).cursor()) as lock_cr:
+            if payload.get('fromMe') and payload.get('source') != 'app':
+                self._wait_lock(lock_cr, WAHA_SEND_LOCK, str(account_id))
+                lock_cr.rollback()  # only a barrier: do not block new sends
+            self._wait_lock(lock_cr, WAHA_MESSAGE_LOCK, '%s:%s' % (account_id, payload.get('id')))
+            request.env.cr.rollback()
+            request.env.invalidate_all()
+            self._handle_incoming_message(data)
+            # Commit before the lock is released.
+            request.env.cr.commit()
+
+    def _wait_lock(self, cr, namespace, key):
+        cr.execute("SET LOCAL lock_timeout = '8s'")
+        cr.execute("SELECT pg_advisory_xact_lock(%s, hashtext(%s))", (namespace, key))
+
     def _handle_incoming_message(self, data):
         """
         Handle incoming message webhook
@@ -88,246 +119,213 @@ class WahaWebhookController(http.Controller):
         Creates waha.message from WAHA webhook payload.
         Orchestrates the creation of message, chat, and partner records.
         """
-        try:
-            payload = data.get('payload', {})
-            session_name = data.get('session')
-            msg_uid = payload.get('id')
-            
-            _logger.info('=== Processing incoming message: %s ===', msg_uid)
-            
-            # Find account
-            account = request.env['waha.account'].sudo().search([
-                ('session_name', '=', session_name)
-            ], limit=1)
-            
-            if not account:
-                _logger.warning('No account found for session: %s', session_name)
-                return
-            
-            # Check if message already exists by msg_uid
-            existing = request.env['waha.message'].sudo().search([
-                ('msg_uid', '=', msg_uid),
-                ('wa_account_id', '=', account.id)
-            ], limit=1)
+        payload = data.get('payload', {})
+        session_name = data.get('session')
+        msg_uid = payload.get('id')
+        if not msg_uid:
+            _logger.warning('Message webhook without id: ignored')
+            return
+        
+        _logger.info('=== Processing incoming message: %s ===', msg_uid)
+        
+        # Find account
+        account = request.env['waha.account'].sudo().search([
+            ('session_name', '=', session_name)
+        ], limit=1)
+        
+        if not account:
+            _logger.warning('No account found for session: %s', session_name)
+            return
+        
+        # Check if message already exists by msg_uid
+        existing = request.env['waha.message'].sudo().search([
+            ('msg_uid', '=', msg_uid),
+            ('wa_account_id', '=', account.id)
+        ], limit=1)
 
-            if existing:
-                _logger.info('Message already exists: %s', existing.id)
-                return
+        if existing:
+            _logger.info('Message already exists: %s', existing.id)
+            return
 
-            # Check if this uid belongs to a multi-attachment batch sent by Odoo.
-            # When N images are sent in one Discuss message, Odoo issues N WAHA API
-            # calls and stores all resulting uids in attachment_msg_uids. Only the
-            # first uid is written to msg_uid, so webhooks for uids 2..N would
-            # otherwise create duplicate waha.message records.
-            request.env.cr.execute(
-                """SELECT id FROM waha_message
-                   WHERE wa_account_id = %s
-                   AND attachment_msg_uids::jsonb @> %s::jsonb
-                   LIMIT 1""",
-                (account.id, json.dumps([msg_uid])),
+        # Check if this uid belongs to a multi-attachment batch sent by Odoo.
+        # When N images are sent in one Discuss message, Odoo issues N WAHA API
+        # calls and stores all resulting uids in attachment_msg_uids. Only the
+        # first uid is written to msg_uid, so webhooks for uids 2..N would
+        # otherwise create duplicate waha.message records.
+        request.env.cr.execute(
+            """SELECT id FROM waha_message
+               WHERE wa_account_id = %s
+               AND attachment_msg_uids::jsonb @> %s::jsonb
+               LIMIT 1""",
+            (account.id, json.dumps([msg_uid])),
+        )
+        if request.env.cr.fetchone():
+            _logger.info(
+                'msg_uid %s is a secondary attachment uid — skipping duplicate creation',
+                msg_uid,
             )
-            if request.env.cr.fetchone():
-                _logger.info(
-                    'msg_uid %s is a secondary attachment uid — skipping duplicate creation',
-                    msg_uid,
-                )
+            return
+
+        # Extract message context
+        context = self._extract_message_context(payload)
+
+        # Echo of a message sent by Odoo whose id was never stored (WAHA
+        # timed out or answered without id): complete that record instead
+        # of creating another one. Only recent ones, so that a new "ok" is
+        # not attached to an old failed "ok".
+        if context['from_me'] and payload.get('source') != 'app' and context['body'] and context['chat_id']:
+            twin = request.env['waha.message'].sudo().search([
+                ('wa_account_id', '=', account.id),
+                ('raw_chat_id', '=', context['chat_id']),
+                ('message_type', '=', 'outbound'),
+                ('body', '=', context['body']),
+                ('msg_uid', 'in', [False, '']),
+                ('state', 'in', ['outgoing', 'sent', 'error']),
+                ('sent_from_device', '=', False),
+                ('create_date', '>=', fields.Datetime.now() - timedelta(minutes=10)),
+            ], order='id desc', limit=1)
+            if twin:
+                _logger.info('Echo %s completes waha.message %s', msg_uid, twin.id)
+                twin.write({
+                    'msg_uid': msg_uid,
+                    'state': 'sent',
+                    'sent_date': twin.sent_date or context['wa_timestamp'],
+                    'failure_type': False,
+                    'failure_reason': False,
+                })
                 return
 
-            # Extract message context
-            context = self._extract_message_context(payload)
-
-            # Race-condition guard for fromMe=True messages.
-            #
-            # When Odoo sends via the WAHA API, WAHA fires the message.any webhook
-            # nearly simultaneously with returning the HTTP response. Odoo's send
-            # transaction may not have committed yet, so message 1574 is invisible
-            # to this webhook thread even though it was just created.
-            #
-            # PostgreSQL READ COMMITTED guarantees that each new SELECT statement
-            # sees the latest committed data — so retrying the search after a short
-            # sleep WILL see the record once Thread 15 commits.
-            #
-            # For source='api' (messages sent by Odoo): retry up to 5 times (100 ms
-            # between attempts → max 400 ms wait). For source='phone' (user tapped
-            # send on their handset): single attempt, no wait.
-            if context['from_me']:
-                source = payload.get('source', '')
-                is_api_source = (source == 'api')
-                max_attempts = 5 if is_api_source else 1
-
-                for attempt in range(max_attempts):
-                    if attempt > 0:
-                        time.sleep(1)
-                        # Re-check by msg_uid first (Thread 15 may have committed by now)
-                        refreshed = request.env['waha.message'].sudo().search([
-                            ('msg_uid', '=', msg_uid),
-                            ('wa_account_id', '=', account.id),
-                        ], limit=1)
-                        if refreshed:
-                            _logger.info(
-                                'fromMe msg_uid found on retry attempt %d: waha.message %s',
-                                attempt, refreshed.id,
-                            )
-                            return
-
-                    if context['body'] and context['chat_id']:
-                        twin = request.env['waha.message'].sudo().search([
-                            ('wa_account_id', '=', account.id),
-                            ('raw_chat_id', '=', context['chat_id']),
-                            ('message_type', '=', 'outbound'),
-                            ('body', '=', context['body']),
-                            ('msg_uid', '=', False),
-                        ], order='id desc', limit=1)
-                        if twin:
-                            _logger.info(
-                                'fromMe webhook matched outbound waha.message %s '
-                                '(attempt %d, source=%s) — stamping msg_uid %s',
-                                twin.id, attempt, source, msg_uid,
-                            )
-                            twin.sudo().write({'msg_uid': msg_uid})
-                            return
-
-                if is_api_source:
-                    _logger.warning(
-                        'fromMe+source=api msg_uid=%s: no twin found after %d attempts. '
-                        'Falling back to creating a new waha.message.',
-                        msg_uid, max_attempts,
-                    )
-            
-            # Validate payload for raw_payload
-            if not payload or not isinstance(payload, dict):
-                _logger.error('Invalid payload for message %s: type=%s, value=%s', 
-                            context['msg_uid'], type(payload).__name__, payload)
-                valid_payload = {}
+        # Validate payload for raw_payload
+        if not payload or not isinstance(payload, dict):
+            _logger.error('Invalid payload for message %s: type=%s, value=%s', 
+                        context['msg_uid'], type(payload).__name__, payload)
+            valid_payload = {}
+        else:
+            valid_payload = payload
+        
+        # Resolve/create the WhatsApp channel BEFORE message creation.
+        # discuss.channel is the single source of truth for conversations;
+        # waha.message._compute_discuss_channel_id is a pure lookup and
+        # never creates channels, so this explicit factory is the entry point.
+        channel = None
+        partner = None
+        if context['chat_id']:
+            if context['is_group']:
+                channel = request.env['discuss.channel'].sudo().find_or_create_wa(
+                    wa_account=account,
+                    chat_id=context['chat_id'],
+                )
             else:
-                valid_payload = payload
-            
-            # Resolve/create the WhatsApp channel BEFORE message creation.
-            # discuss.channel is the single source of truth for conversations;
-            # waha.message._compute_discuss_channel_id is a pure lookup and
-            # never creates channels, so this explicit factory is the entry point.
-            channel = None
-            partner = None
-            if context['chat_id']:
-                if context['is_group']:
-                    channel = request.env['discuss.channel'].sudo().find_or_create_wa(
-                        wa_account=account,
-                        chat_id=context['chat_id'],
-                    )
-                else:
-                    waha_partner = request.env['waha.partner'].sudo().find_or_create_by_lid_or_phone(
-                        lid=context['sender_lid'],
-                        phone=context['sender_phone'],
-                        wa_account=account,
-                        auto_enrich=True,
-                    )
-                    partner = waha_partner.partner_id if waha_partner else False
-                    channel = request.env['discuss.channel'].sudo().find_or_create_wa(
-                        wa_account=account,
-                        chat_id=context['chat_id'],
-                        partner=partner,
-                    )
-                _logger.info(
-                    'Resolved WhatsApp channel %s for chat_id %s (group=%s)',
-                    channel.id if channel else None, context['chat_id'], context['is_group'],
+                waha_partner = request.env['waha.partner'].sudo().find_or_create_by_lid_or_phone(
+                    lid=context['sender_lid'],
+                    phone=context['sender_phone'],
+                    wa_account=account,
+                    auto_enrich=True,
                 )
-            
-            # Create waha.message with raw fields (relationships auto-computed)
-            vals = {
-                'msg_uid': context['msg_uid'],
-                'wa_account_id': account.id,
-                'discuss_channel_id': channel.id if channel else False,
-                'message_type': 'outbound' if context['from_me'] else 'inbound',
-                'state': 'sent' if context['from_me'] else 'received',
-                'body': context['body'],
-                'raw_chat_id': context['chat_id'],
-                'raw_sender_lid': context['sender_lid'],
-                'raw_sender_phone': context['sender_phone'],
-                'wa_timestamp': context['wa_timestamp'],
-                'raw_payload': valid_payload,
-            }
+                partner = waha_partner.partner_id if waha_partner else False
+                channel = request.env['discuss.channel'].sudo().find_or_create_wa(
+                    wa_account=account,
+                    chat_id=context['chat_id'],
+                    partner=partner,
+                )
+            _logger.info(
+                'Resolved WhatsApp channel %s for chat_id %s (group=%s)',
+                channel.id if channel else None, context['chat_id'], context['is_group'],
+            )
+        
+        # Create waha.message with raw fields (relationships auto-computed)
+        vals = {
+            'msg_uid': context['msg_uid'],
+            'wa_account_id': account.id,
+            'discuss_channel_id': channel.id if channel else False,
+            'message_type': 'outbound' if context['from_me'] else 'inbound',
+            'state': 'sent' if context['from_me'] else 'received',
+            'body': context['body'],
+            'raw_chat_id': context['chat_id'],
+            'raw_sender_lid': context['sender_lid'],
+            'raw_sender_phone': context['sender_phone'],
+            'wa_timestamp': context['wa_timestamp'],
+            'raw_payload': valid_payload,
+        }
 
-            # Mark messages sent from a physical device (not via the WAHA API from Odoo).
-            # These are stored for visibility only and must never be re-sent.
-            if context['from_me']:
-                vals['sent_from_device'] = (payload.get('source', '') != 'api')
+        # Mark messages sent from a physical device (not via the WAHA API from Odoo).
+        # These are stored for visibility only and must never be re-sent.
+        if context['from_me']:
+            vals['sent_from_device'] = (payload.get('source', '') != 'api')
+        
+        if context['participant']:
+            vals['participant_id'] = context['participant']
+        
+        # Handle reply_to from quoted message
+        if context.get('reply_to_stanza_id'):
+            stanza_id = context['reply_to_stanza_id']
+            original_msg = self._find_reply_to_message(
+                request.env,
+                account,
+                context['chat_id'],
+                stanza_id,
+            )
             
-            if context['participant']:
-                vals['participant_id'] = context['participant']
-            
-            # Handle reply_to from quoted message
-            if context.get('reply_to_stanza_id'):
-                stanza_id = context['reply_to_stanza_id']
-                original_msg = self._find_reply_to_message(
-                    request.env,
-                    account,
-                    context['chat_id'],
-                    stanza_id,
-                )
-                
-                if original_msg:
-                    vals['reply_to_message_id'] = original_msg.id
-                    vals['reply_to_msg_uid'] = original_msg.msg_uid
-                    _logger.info('Message is reply to stanzaID %s (found msg: %s)', stanza_id, original_msg.id)
-                else:
-                    _logger.warning('Reply to message with ID %s not found', stanza_id)
-            
-            message_env = request.env['waha.message'].sudo()
-            if context['from_me']:
-                message_env = message_env.with_context(
-                    allow_outbound_discuss_sync=True,
-                    waha_webhook_source=payload.get('source', ''),
-                )
-            message = message_env.create(vals)
-            _logger.info('Created waha.message: %s (type=%s, relations auto-computed)',
-                        message.id, context['from_me'] and 'outbound' or 'inbound')
-            
-            # Get auto-computed channel and partner
-            channel = message.discuss_channel_id
-            partner = message.partner_id
-            
-            _logger.info('Resolved relations: channel=%s, partner=%s, mail_message=%s', 
-                        channel.id if channel else None,
-                        partner.id if partner else None,
-                        message.mail_message_id.id if message.mail_message_id else None)
-            
-            if not channel:
-                _logger.error('Failed to resolve channel for message %s', message.id)
-                return
-            
-            # Log discuss channel details
-            _logger.info('Discuss channel details: id=%s, name=%s, type=%s, members=%s',
-                       channel.id,
-                       channel.name,
-                       channel.channel_type,
-                       len(channel.channel_partner_ids))
-            
-            # Only create discuss.message for INBOUND messages
-            # Outbound messages already have mail_message_id from _compute_mail_message_id
-            if not context['from_me']:
-                if not partner:
-                    _logger.warning('No partner for inbound message %s', message.id)
-                
-                # Create discuss.message in channel (auto-computed)
-                discuss_channel = channel
-                if discuss_channel and message.mail_message_id:
-                    _logger.info('Discuss message auto-created: %s', message.mail_message_id.id)
-                else:
-                    _logger.warning('Failed to auto-create discuss message for %s', message.id)
+            if original_msg:
+                vals['reply_to_message_id'] = original_msg.id
+                vals['reply_to_msg_uid'] = original_msg.msg_uid
+                _logger.info('Message is reply to stanzaID %s (found msg: %s)', stanza_id, original_msg.id)
             else:
-                _logger.info('Skipping discuss.message for outbound message (already exists)')
+                _logger.warning('Reply to message with ID %s not found', stanza_id)
+        
+        message_env = request.env['waha.message'].sudo()
+        if context['from_me']:
+            message_env = message_env.with_context(
+                allow_outbound_discuss_sync=True,
+                waha_webhook_source=payload.get('source', ''),
+            )
+        message = message_env.create(vals)
+        _logger.info('Created waha.message: %s (type=%s, relations auto-computed)',
+                    message.id, context['from_me'] and 'outbound' or 'inbound')
+        
+        # Get auto-computed channel and partner
+        channel = message.discuss_channel_id
+        partner = message.partner_id
+        
+        _logger.info('Resolved relations: channel=%s, partner=%s, mail_message=%s', 
+                    channel.id if channel else None,
+                    partner.id if partner else None,
+                    message.mail_message_id.id if message.mail_message_id else None)
+        
+        if not channel:
+            _logger.error('Failed to resolve channel for message %s', message.id)
+            return
+        
+        # Log discuss channel details
+        _logger.info('Discuss channel details: id=%s, name=%s, type=%s, members=%s',
+                   channel.id,
+                   channel.name,
+                   channel.channel_type,
+                   len(channel.channel_partner_ids))
+        
+        # Only create discuss.message for INBOUND messages
+        # Outbound messages already have mail_message_id from _compute_mail_message_id
+        if not context['from_me']:
+            if not partner:
+                _logger.warning('No partner for inbound message %s', message.id)
             
-            # Process media attachments - now delegated to waha.message
-            message.process_payload_media()
-            
-            # Update channel activity
-            channel._touch_wa_activity(message.wa_timestamp)
-            
-            _logger.info('Successfully processed incoming message: %s', message.id)
-            
-        except Exception as e:
-            _logger.exception('Error handling incoming message: %s', str(e))
-    
+            # Create discuss.message in channel (auto-computed)
+            discuss_channel = channel
+            if discuss_channel and message.mail_message_id:
+                _logger.info('Discuss message auto-created: %s', message.mail_message_id.id)
+            else:
+                _logger.warning('Failed to auto-create discuss message for %s', message.id)
+        else:
+            _logger.info('Skipping discuss.message for outbound message (already exists)')
+        
+        # Process media attachments - now delegated to waha.message
+        message.process_payload_media()
+        
+        # Update channel activity
+        channel._touch_wa_activity(message.wa_timestamp)
+        
+        _logger.info('Successfully processed incoming message: %s', message.id)
+
     def _extract_message_context(self, payload):
         """
         Extract and normalize message context from WAHA payload
@@ -390,7 +388,7 @@ class WahaWebhookController(http.Controller):
         # Extract timestamp
         timestamp_value = payload.get('timestamp')
         wa_timestamp = None
-        if timestamp_value:
+        if timestamp_value is not None:
             try:
                 wa_timestamp = datetime.fromtimestamp(int(timestamp_value))
             except (ValueError, TypeError):
@@ -481,36 +479,35 @@ class WahaWebhookController(http.Controller):
         Handle message acknowledgment webhook
         
         ACK values:
-        - 0: ERROR
-        - 1: PENDING
-        - 2: SERVER
-        - 3: DEVICE
-        - 4: READ
-        - 5: PLAYED
+        - -1: ERROR
+        - 0: PENDING
+        - 1: SERVER
+        - 2: DEVICE
+        - 3: READ
+        - 4: PLAYED
         """
-        try:
-            payload = data.get('payload', {})
-            msg_uid = payload.get('id')
-            
-            if not msg_uid:
-                _logger.warning('No message ID in ACK webhook')
-                return
-            
-            # Find message by msg_uid
-            message = request.env['waha.message'].sudo().search([
-                ('msg_uid', '=', msg_uid)
-            ], limit=1)
-            
-            if not message:
-                _logger.warning('Message not found for ACK: %s', msg_uid)
-                return
-            
-            # Delegate to waha.message.update_status_from_webhook
+        payload = data.get('payload', {})
+        msg_uid = payload.get('id')
+        
+        if not msg_uid:
+            _logger.warning('No message ID in ACK webhook')
+            return
+        
+        # Find message by msg_uid
+        messages = request.env['waha.message'].sudo().search([
+            ('msg_uid', '=', msg_uid),
+            ('wa_account_id.session_name', '=', data.get('session')),
+        ])
+        
+        if not messages:
+            _logger.warning('Message not found for ACK: %s', msg_uid)
+            return
+        
+        # Delegate to waha.message.update_status_from_webhook
+        # Historical duplicates share the id: keep all of them in step.
+        for message in messages:
             message.update_status_from_webhook(payload)
-            
-        except Exception as e:
-            _logger.exception('Error handling message ACK: %s', str(e))
-    
+
     def _handle_session_status(self, data):
         """
         Handle session status change webhook
@@ -522,33 +519,29 @@ class WahaWebhookController(http.Controller):
         - WORKING
         - FAILED
         """
-        try:
-            session_name = data.get('session')
-            payload = data.get('payload', {})
-            status = payload.get('status')
-            
-            # Find account
-            account = request.env['waha.account'].sudo().search([
-                ('session_name', '=', session_name)
-            ], limit=1)
-            
-            if not account:
-                _logger.warning('No account found for session: %s', session_name)
-                return
-            
-            # Map WAHA status to account status
-            status_mapping = {
-                'STOPPED': 'disconnected',
-                'STARTING': 'connecting',
-                'SCAN_QR_CODE': 'connecting',
-                'WORKING': 'connected',
-                'FAILED': 'error',
-            }
-            
-            new_status = status_mapping.get(status)
-            if new_status and new_status != account.status:
-                account.write({'status': new_status})
-                _logger.info('Account %s status updated to: %s', account.name, new_status)
-            
-        except Exception as e:
-            _logger.exception('Error handling session status: %s', str(e))
+        session_name = data.get('session')
+        payload = data.get('payload', {})
+        status = payload.get('status')
+        
+        # Find account
+        account = request.env['waha.account'].sudo().search([
+            ('session_name', '=', session_name)
+        ], limit=1)
+        
+        if not account:
+            _logger.warning('No account found for session: %s', session_name)
+            return
+        
+        # Map WAHA status to account status
+        status_mapping = {
+            'STOPPED': 'disconnected',
+            'STARTING': 'connecting',
+            'SCAN_QR_CODE': 'connecting',
+            'WORKING': 'connected',
+            'FAILED': 'error',
+        }
+        
+        new_status = status_mapping.get(status)
+        if new_status and new_status != account.status:
+            account.write({'status': new_status})
+            _logger.info('Account %s status updated to: %s', account.name, new_status)

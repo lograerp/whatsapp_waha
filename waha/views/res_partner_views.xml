@@ -15,12 +15,12 @@
                 </button>
                 <button name="action_send_whatsapp_message" type="object"
                         class="oe_stat_button" icon="fa-whatsapp"
-                        invisible="not mobile and not phone">
+                        invisible="not phone">
                     <span>Send WhatsApp</span>
                 </button>
                 <button name="action_get_whatsapp_info" type="object"
                         class="oe_stat_button" icon="fa-info-circle"
-                        invisible="not mobile and not phone"
+                        invisible="not phone"
                         title="Get WhatsApp contact info from WAHA API (debugging)">
                     <span>WhatsApp Info</span>
                 </button>
@@ -29,7 +29,7 @@
             <!-- Add WhatsApp account field -->
             <xpath expr="//field[@name='user_id']" position="after">
                 <field name="wa_account_id" 
-                       invisible="not mobile and not phone"/>
+                       invisible="not phone"/>
             </xpath>
         </field>
     </record>

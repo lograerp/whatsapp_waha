@@ -5,12 +5,15 @@ import html
 import logging
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
+from functools import partial
 from html.parser import HTMLParser
 
-from odoo import models, fields, api, _
+from odoo import SUPERUSER_ID, models, fields, api, _
 from odoo.exceptions import ValidationError, UserError
+from odoo.addons.mail.tools.discuss import Store
 from odoo.addons.waha.tools.waha_api import WahaApi
+from odoo.modules.registry import Registry
 
 _logger = logging.getLogger(__name__)
 
@@ -312,6 +315,13 @@ class WahaMessage(models.Model):
         help="List of WAHA message IDs for each individual attachment sent in a "
              "multi-attachment message. Used to deduplicate webhook echoes when a "
              "single Odoo message triggers multiple WAHA sends."
+    )
+
+    wa_template_id = fields.Many2one(
+        'waha.template',
+        string="Template",
+        ondelete='set null',
+        index='btree_not_null',
     )
 
     active = fields.Boolean(default=True)
@@ -796,150 +806,167 @@ class WahaMessage(models.Model):
 
     @api.depends('discuss_channel_id', 'waha_partner_id', 'state', 'body', 'wa_account_id')
     def _compute_msg_uid(self):
-        """
-        Auto-compute msg_uid by sending message through WAHA
-        
-        For outbound messages without msg_uid:
-        - Validates required fields
-        - Sends message through WAHA API
-        - Sets msg_uid from WAHA response
-        - Updates state to 'sent'
-        
-        For inbound messages or messages with msg_uid: keeps existing value
-        """
+        """Queue outgoing messages; the id is written once WAHA answers."""
         for message in self:
-            # Skip if already has msg_uid or is inbound
-            if message.msg_uid or message.message_type == 'inbound':
-                continue
-            
-            # Skip if not outgoing state
-            if message.state != 'outgoing':
-                continue
+            message.msg_uid = message.msg_uid
+        self.filtered(lambda m: m._can_be_sent())._send_after_commit()
 
+    def _can_be_sent(self):
+        self.ensure_one()
+        return bool(
+            self.id
+            and self.message_type == 'outbound'
+            and self.state == 'outgoing'
+            and not self.msg_uid
             # Never re-send messages that came in from a physical device
-            if message.sent_from_device:
-                continue
-            
-            # Need channel and account to send
-            if not message.discuss_channel_id or not message.wa_account_id:
-                continue
-            
-            # Check account is connected
-            if message.wa_account_id.status != 'connected':
-                _logger.warning(
-                    'Cannot auto-send message %s: account not connected',
-                    message.id
-                )
-                continue
-            
-            # Auto-send through WAHA
-            _logger.info(
-                'Auto-sending message %s through WAHA (compute msg_uid)',
-                message.id
+            and not self.sent_from_device
+            and self.discuss_channel_id
+            and self.wa_account_id.active
+            and self.wa_account_id.status == 'connected'
+        )
+
+    def _send_after_commit(self):
+        """Send once the current transaction is committed.
+
+        Calling WAHA inside the transaction is not safe: if it fails later
+        (two users or a webhook touching the same channel is enough), Odoo runs
+        it again and the customer gets the message twice. After the commit
+        there is nothing left to repeat.
+        """
+        dbname = self.env.cr.dbname
+        context = dict(self.env.context)
+        for message_id in self.ids:
+            self.env.cr.postcommit.add(
+                partial(self._send_with_new_cursor, dbname, message_id, context)
             )
-            
-            try:
-                api = WahaApi(message.wa_account_id)
 
-                chat_wa_id = message.discuss_channel_id.wa_chat_id
-                body_clean = _html_to_whatsapp(message.body)
+    @staticmethod
+    def _send_with_new_cursor(dbname, message_id, context):
+        try:
+            with Registry(dbname).cursor() as cr:
+                env = api.Environment(cr, SUPERUSER_ID, context)
+                env['waha.message'].browse(message_id)._send_to_waha()
+        except Exception:
+            # The message is already saved: do not fail the user's request.
+            _logger.exception('Could not send waha.message %s', message_id)
 
-                # Sort ascending by id so attachments are sent in the order they
-                # were uploaded, not reversed (ir.attachment default is id desc).
-                attachments = message.attachment_ids.sorted(key=lambda a: a.id)
+    def _send_to_waha(self):
+        """Send this message, once, and store the result.
 
-                if not attachments and not body_clean:
-                    _logger.warning('Message %s has no body or attachments', message.id)
-                    continue
+        After calling WAHA only this row is written, and it is locked, so the
+        transaction cannot fail and forget that the message was sent.
+        """
+        self.ensure_one()
+        self.env.cr.execute(
+            "SELECT id FROM waha_message WHERE id = %s AND state = 'outgoing' FOR UPDATE SKIP LOCKED",
+            (self.id,),
+        )
+        if not self.env.cr.fetchone() or not self._can_be_sent():
+            return
+        self.wa_account_id._lock_for_send()
 
-                all_uids = []
+        all_uids = []
+        try:
+            self._call_waha(WahaApi(self.wa_account_id), all_uids)
+        except Exception as e:
+            error_msg = str(e)
+            _logger.error('Failed to send message %s: %s', self.id, error_msg)
+            if 'No LID for user' in error_msg or 'not found' in error_msg.lower():
+                failure_type = 'contact_not_found'
+            elif 'Invalid session' in error_msg or 'not connected' in error_msg.lower():
+                failure_type = 'account'
+            else:
+                failure_type = 'unknown'
+            vals = {
+                'state': 'error',
+                'failure_type': failure_type,
+                'failure_reason': error_msg,
+            }
+        else:
+            # Without id WAHA accepted it anyway: it is sent.
+            vals = {
+                'state': 'sent',
+                'msg_uid': all_uids[0] if all_uids else False,
+                'sent_date': fields.Datetime.now(),
+            }
+        # Every id, so the webhook recognises the echoes of attachments 2..N
+        # (also of those sent before one failed).
+        if len(all_uids) > 1 or (all_uids and vals['state'] == 'error'):
+            vals['attachment_msg_uids'] = all_uids
+        self.write(vals)
+        self._push_delivery_state()
 
-                if not attachments:
-                    # Text-only message
-                    _logger.info('Sending text message to %s', chat_wa_id)
-                    result = api.send_text(chat_wa_id, body_clean, message.reply_to_msg_uid)
-                    if result and result.get('id'):
-                        all_uids.append(result['id'])
-                else:
-                    # Send every attachment; caption and reply_to only on the first.
-                    for idx, att in enumerate(attachments):
-                        caption = body_clean if idx == 0 else None
-                        reply_to = message.reply_to_msg_uid if idx == 0 else None
-                        mime = att.mimetype or ''
+    def _call_waha(self, api_client, all_uids):
+        """Call WAHA, adding to ``all_uids`` the id of each message sent."""
+        self.ensure_one()
+        chat_wa_id = self.discuss_channel_id.wa_chat_id
+        body_clean = _html_to_whatsapp(self.body)
+        # Sort ascending by id so attachments are sent in the order they
+        # were uploaded, not reversed (ir.attachment default is id desc).
+        attachments = self.attachment_ids.sorted(key=lambda a: a.id)
 
-                        raw = att.datas
-                        if isinstance(raw, bytes):
-                            raw = raw.decode('utf-8')
+        if not attachments:
+            if not body_clean:
+                raise UserError(_('The message has no text or attachments'))
+            results = [lambda: api_client.send_text(chat_wa_id, body_clean, self.reply_to_msg_uid)]
+        else:
+            results = [
+                partial(
+                    self._call_waha_attachment, api_client, chat_wa_id, attachment,
+                    # Caption and reply_to only on the first.
+                    body_clean if index == 0 else None,
+                    self.reply_to_msg_uid if index == 0 else None,
+                )
+                for index, attachment in enumerate(attachments)
+            ]
+        for call in results:
+            result = call()
+            if result and result.get('id'):
+                all_uids.append(result['id'])
+            else:
+                _logger.warning('WAHA returned no id for message %s', self.id)
 
-                        _logger.info(
-                            'Sending attachment %d/%d for message %s: name=%s, mime=%s',
-                            idx + 1, len(attachments), message.id, att.name, mime,
-                        )
+    def _call_waha_attachment(self, api_client, chat_wa_id, attachment, caption, reply_to):
+        mime = attachment.mimetype or ''
+        raw = attachment.datas
+        if isinstance(raw, bytes):
+            raw = raw.decode('utf-8')
+        if mime.startswith('image/'):
+            return api_client.send_image(
+                chat_wa_id, raw, caption=caption, filename=attachment.name, reply_to=reply_to)
+        if mime.startswith('video/'):
+            return api_client.send_video(chat_wa_id, raw, caption=caption, reply_to=reply_to)
+        if mime.startswith('audio/'):
+            return api_client.send_voice(chat_wa_id, raw, convert=True, reply_to=reply_to)
+        return api_client.send_file(
+            chat_wa_id, raw, attachment.name, mime, caption=caption, reply_to=reply_to)
 
-                        if mime.startswith('image/'):
-                            result = api.send_image(
-                                chat_wa_id, raw,
-                                caption=caption, filename=att.name, reply_to=reply_to,
-                            )
-                        elif mime.startswith('video/'):
-                            result = api.send_video(
-                                chat_wa_id, raw,
-                                caption=caption, reply_to=reply_to,
-                            )
-                        elif mime.startswith('audio/'):
-                            result = api.send_voice(
-                                chat_wa_id, raw,
-                                convert=True, reply_to=reply_to,
-                            )
-                        else:
-                            result = api.send_file(
-                                chat_wa_id, raw, att.name, mime,
-                                caption=caption, reply_to=reply_to,
-                            )
+    def _push_delivery_state(self):
+        """Refresh the status icon in the open Discuss windows."""
+        for message in self:
+            if message.mail_message_id and message.discuss_channel_id:
+                store = Store(bus_channel=message.discuss_channel_id)
+                store.add_records_fields(
+                    message.mail_message_id, {'waha_delivery_state': message.state})
+                store.bus_send()
 
-                        if result and result.get('id'):
-                            all_uids.append(result['id'])
-                            _logger.info(
-                                'Attachment %d/%d sent, uid=%s',
-                                idx + 1, len(attachments), result['id'],
-                            )
-                        else:
-                            _logger.warning(
-                                'Attachment %d/%d returned no id for message %s',
-                                idx + 1, len(attachments), message.id,
-                            )
-
-                if all_uids:
-                    message.msg_uid = all_uids[0]
-                    message.state = 'sent'
-                    message.sent_date = fields.Datetime.now()
-                    # Store all uids so the webhook dedup can silence the echoes
-                    # for attachments 2..N without creating duplicate records.
-                    if len(all_uids) > 1:
-                        message.attachment_msg_uids = all_uids
-                    _logger.info(
-                        'Auto-sent message %s: %d uid(s) %s',
-                        message.id, len(all_uids), all_uids,
-                    )
-                    if message.discuss_channel_id:
-                        message.discuss_channel_id._touch_wa_activity()
-
-            except Exception as e:
-                error_msg = str(e)
-                _logger.error('Failed to auto-send message %s: %s', message.id, error_msg)
-                
-                # Classify error
-                if 'No LID for user' in error_msg or 'not found' in error_msg.lower():
-                    failure_type = 'contact_not_found'
-                elif 'Invalid session' in error_msg or 'not connected' in error_msg.lower():
-                    failure_type = 'account'
-                else:
-                    failure_type = 'unknown'
-                
-                # Update state to error (but don't set msg_uid)
-                message.state = 'error'
-                message.failure_type = failure_type
-                message.failure_reason = error_msg
+    @api.model
+    def _cron_flag_unconfirmed(self):
+        """Show as failed what stayed as outgoing (server stopped while sending,
+        account not connected). It is not sent again by itself, because it is
+        not known whether WAHA got it: the user decides with Retry."""
+        messages = self.search([
+            ('message_type', '=', 'outbound'),
+            ('state', '=', 'outgoing'),
+            ('write_date', '<', fields.Datetime.now() - timedelta(minutes=15)),
+        ])
+        if messages:
+            messages.write({
+                'state': 'error',
+                'failure_type': 'unknown',
+                'failure_reason': _('The delivery was not confirmed. Check WhatsApp before retrying.'),
+            })
+            messages._push_delivery_state()
 
     # ============================================================
     # HELPER METHODS
@@ -1496,95 +1523,6 @@ class WahaMessage(models.Model):
         
         return message
     
-    def _send_through_waha(self):
-        """
-        Send this message through WAHA API (manual/retry)
-        
-        Note: This is now mainly for manual retry actions.
-        Normal sending happens automatically via _compute_msg_uid.
-        
-        Returns:
-            str: msg_uid from WAHA response
-        """
-        self.ensure_one()
-        
-        if self.wa_account_id.status != 'connected':
-            raise UserError(_('WhatsApp account is not connected'))
-        
-        _logger.info('Manually sending message %s through WAHA', self.id)
-        
-        try:
-            api = WahaApi(self.wa_account_id)
-
-            chat_wa_id = self.discuss_channel_id.wa_chat_id if self.discuss_channel_id else False
-            if not chat_wa_id:
-                _logger.warning('Message %s has no discuss channel', self.id)
-                return ''
-            body_clean = _html_to_whatsapp(self.body)
-
-            attachments = self.attachment_ids.sorted(key=lambda a: a.id)
-            first_uid = None
-
-            if not attachments:
-                result = api.send_text(chat_wa_id, body_clean, self.reply_to_msg_uid)
-                if result and result.get('id'):
-                    first_uid = result['id']
-            else:
-                for idx, att in enumerate(attachments):
-                    caption = body_clean if idx == 0 else None
-                    reply_to = self.reply_to_msg_uid if idx == 0 else None
-                    mime = att.mimetype or ''
-                    raw = att.datas
-                    if isinstance(raw, bytes):
-                        raw = raw.decode('utf-8')
-
-                    if mime.startswith('image/'):
-                        result = api.send_image(chat_wa_id, raw, caption=caption, filename=att.name, reply_to=reply_to)
-                    elif mime.startswith('video/'):
-                        result = api.send_video(chat_wa_id, raw, caption=caption, reply_to=reply_to)
-                    elif mime.startswith('audio/'):
-                        result = api.send_voice(chat_wa_id, raw, convert=True, reply_to=reply_to)
-                    else:
-                        result = api.send_file(chat_wa_id, raw, att.name, mime, caption=caption, reply_to=reply_to)
-
-                    if result and result.get('id') and first_uid is None:
-                        first_uid = result['id']
-
-            msg_uid = first_uid or ''
-            self.write({
-                'state': 'sent',
-                'msg_uid': msg_uid,
-                'sent_date': fields.Datetime.now(),
-            })
-            
-            _logger.info('Message sent successfully: %s', msg_uid)
-            
-            # Update channel activity
-            if self.discuss_channel_id:
-                self.discuss_channel_id._touch_wa_activity()
-            
-            return msg_uid
-            
-        except Exception as e:
-            error_msg = str(e)
-            _logger.error('Failed to send message: %s', error_msg)
-            
-            # Classify error
-            if 'No LID for user' in error_msg or 'not found' in error_msg.lower():
-                failure_type = 'contact_not_found'
-            elif 'Invalid session' in error_msg or 'not connected' in error_msg.lower():
-                failure_type = 'account'
-            else:
-                failure_type = 'unknown'
-            
-            self.write({
-                'state': 'error',
-                'failure_type': failure_type,
-                'failure_reason': error_msg,
-            })
-            
-            raise
-
     # ============================================================
     # STATUS UPDATES
     # ============================================================
@@ -1598,21 +1536,30 @@ class WahaMessage(models.Model):
         """
         self.ensure_one()
         
-        ack = status_data.get('ack', 0)
-        
-        # Map WAHA ACK to state
-        state_mapping = {
-            0: 'error',
-            1: 'outgoing',
-            2: 'sent',
-            3: 'delivered',
+        if self.message_type != 'outbound':
+            return
+
+        # -1 error, 0 pending, 1 server, 2 device, 3 read, 4 played
+        ack = status_data.get('ack')
+        new_state = {
+            -1: 'error',
+            1: 'sent',
+            2: 'delivered',
+            3: 'read',
             4: 'read',
-            5: 'read',
-        }
-        
-        new_state = state_mapping.get(ack, self.state)
-        
-        if new_state != self.state:
+        }.get(ack)
+
+        # Acks may arrive late or repeated: never go back.
+        order = ['outgoing', 'sent', 'delivered', 'read']
+        if new_state == 'error':
+            advance = self.state in ('outgoing', 'sent')
+        elif new_state:
+            advance = self.state not in order or order.index(new_state) > order.index(self.state)
+        else:
+            advance = False
+
+        if advance:
+            previous_state = self.state
             vals = {'state': new_state}
             
             if new_state == 'sent' and not self.sent_date:
@@ -1623,7 +1570,8 @@ class WahaMessage(models.Model):
                 vals['read_date'] = fields.Datetime.now()
             
             self.write(vals)
-            _logger.info('Updated message %s status: %s → %s', self.id, self.state, new_state)
+            self._push_delivery_state()
+            _logger.info('Updated message %s status: %s → %s', self.id, previous_state, new_state)
 
     # ============================================================
     # ACTIONS
@@ -1637,21 +1585,16 @@ class WahaMessage(models.Model):
             
             _logger.info('Retrying send for message %s', message.id)
             
-            # Clear previous error state (but keep mail_message_id to prevent duplicates)
+            # Clear the error (but keep mail_message_id to prevent duplicates).
+            # Going back to outgoing without id queues it again.
             message.write({
                 'state': 'outgoing',
                 'failure_type': False,
                 'failure_reason': False,
-                'msg_uid': False,  # Clear to allow resend
+                'msg_uid': False,
+                'attachment_msg_uids': False,
             })
-            
-            # Send directly (don't use compute to avoid side effects)
-            try:
-                message._send_through_waha()
-                _logger.info('Message %s resent successfully', message.id)
-            except Exception as e:
-                _logger.error('Retry failed for message %s: %s', message.id, str(e))
-    
+
     def action_view_discuss_message(self):
         """Open linked discuss message"""
         self.ensure_one()

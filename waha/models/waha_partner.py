@@ -1,9 +1,11 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 
 import logging
+
 from odoo import models, fields, api, _
 from odoo.exceptions import ValidationError, UserError
 from odoo.addons.phone_validation.tools import phone_validation
+from odoo.addons.waha.tools.waha_api import WahaApi
 
 _logger = logging.getLogger(__name__)
 
@@ -120,7 +122,6 @@ class WahaPartner(models.Model):
                 continue
             
             try:
-                from odoo.addons.waha.tools.waha_api import WahaApi
                 api = WahaApi(partner.wa_account_id)
                 
                 # Normalize phone before API call
@@ -149,7 +150,6 @@ class WahaPartner(models.Model):
         """
         if self.lid and not self.partner_id.phone and self.wa_account_id:
             try:
-                from odoo.addons.waha.tools.waha_api import WahaApi
                 api = WahaApi(self.wa_account_id)
                 
                 # Get phone from LID
@@ -208,7 +208,6 @@ class WahaPartner(models.Model):
             # If we only have LID, try to get phone
             if lid and not normalized_phone:
                 try:
-                    from odoo.addons.waha.tools.waha_api import WahaApi
                     api = WahaApi(wa_account)
                     result = api.get_phone_by_lid(lid)
                     if result and result.get('pn'):
@@ -220,7 +219,6 @@ class WahaPartner(models.Model):
             # If we only have phone, try to get LID
             elif normalized_phone and not lid:
                 try:
-                    from odoo.addons.waha.tools.waha_api import WahaApi
                     api = WahaApi(wa_account)
                     result = api.get_lid_by_phone(normalized_phone)
                     if result and result.get('lid'):
@@ -247,7 +245,7 @@ class WahaPartner(models.Model):
         # 2. Try to find by phone number
         if normalized_phone:
             waha_partner = self.search([
-                ('phone_number', '=', normalized_phone),
+                ('phone_number', 'in', [normalized_phone, f'+{normalized_phone}']),
                 ('wa_account_id', '=', wa_account.id),
             ], limit=1)
             
@@ -300,7 +298,6 @@ class WahaPartner(models.Model):
         # Try to enrich from WAHA before creating
         if auto_enrich and (normalized_phone or lid):
             try:
-                from odoo.addons.waha.tools.waha_api import WahaApi
                 api = WahaApi(wa_account)
                 
                 # Get contact info by phone or LID
@@ -361,7 +358,7 @@ class WahaPartner(models.Model):
             
             # Update name if current name is generic and we have better one
             if contact_name and contact_name != f"WhatsApp +{normalized_phone}":
-                if not partner.name or 'WhatsApp' in partner.name or partner.name == normalized_phone:
+                if partner._has_placeholder_wa_name():
                     update_vals['name'] = contact_name
                     _logger.info('Updated partner %s name to: %s', partner.id, contact_name)
             
@@ -489,7 +486,6 @@ class WahaPartner(models.Model):
         try:
             # Use provided contact_info or fetch from API
             if not contact_info:
-                from odoo.addons.waha.tools.waha_api import WahaApi
                 api = WahaApi(self.wa_account_id)
                 
                 identifier = self.wa_contact_id if self.wa_contact_id else (
@@ -515,10 +511,10 @@ class WahaPartner(models.Model):
                     vals['wa_contact_id'] = wa_contact_id
                     _logger.info('Got wa_contact_id from WAHA: %s', wa_contact_id)
             
-            # Extract and update partner name
+            # Name: only replaces the one this module generated
             wa_name = self._extract_contact_name(contact_info)
             _logger.info('Extracted name from WAHA: %s', wa_name)
-            if wa_name:
+            if wa_name and self.partner_id._has_placeholder_wa_name():
                 self.partner_id.sudo().write({'name': wa_name})
                 _logger.info('Updated partner name to: %s', wa_name)
             
@@ -541,9 +537,9 @@ class WahaPartner(models.Model):
             self.write(vals)
             _logger.info('Enriched waha.partner %s from WAHA', self.id)
             
-            # Download and update avatar
+            # Download the avatar only if the contact has no image
             avatar = self._download_contact_avatar(self.wa_account_id, contact_info)
-            if avatar:
+            if avatar and not self.partner_id.image_1920:
                 self.partner_id.write({'image_1920': avatar})
                 _logger.info('Updated partner avatar for %s', self.partner_id.name)
         
@@ -578,7 +574,6 @@ class WahaPartner(models.Model):
         
         # Try to get from WAHA
         try:
-            from odoo.addons.waha.tools.waha_api import WahaApi
             api = WahaApi(self.wa_account_id)
             
             identifier = self.lid if self.lid else self._normalize_phone(self.phone_number, self.wa_account_id)
@@ -610,7 +605,6 @@ class WahaPartner(models.Model):
             base64 encoded image or False
         """
         try:
-            from odoo.addons.waha.tools.waha_api import WahaApi
             import requests
             import base64
             
@@ -685,7 +679,6 @@ class WahaPartner(models.Model):
             return {'exists': False, 'error': 'Invalid phone number'}
         
         try:
-            from odoo.addons.waha.tools.waha_api import WahaApi
             api = WahaApi(wa_account)
             
             # Check if number exists in WhatsApp
@@ -754,7 +747,6 @@ class WahaPartner(models.Model):
         
         for record in self:
             try:
-                from odoo.addons.waha.tools.waha_api import WahaApi
                 api = WahaApi(record.wa_account_id)
                 
                 # Use LID if available, otherwise phone

@@ -12,6 +12,10 @@ from odoo.addons.waha.tools.waha_api import WahaApi
 
 _logger = logging.getLogger(__name__)
 
+# Namespaces of the PostgreSQL advisory locks (see controller/webhook.py).
+WAHA_SEND_LOCK = 1463897089
+WAHA_MESSAGE_LOCK = 1463897090
+
 
 class WahaAccount(models.Model):
     _name = 'waha.account'
@@ -138,6 +142,18 @@ class WahaAccount(models.Model):
         if 'account_partner_id' in vals and vals['account_partner_id']:
             self._sync_account_partner_to_channels()
         return res
+
+    def _lock_for_send(self):
+        """Mark a send in progress until this transaction ends.
+
+        Shared: sends do not block each other. The webhook waits for it before
+        deciding whether the echo of a sent message is already recorded.
+        """
+        self.ensure_one()
+        self.env.cr.execute(
+            "SELECT pg_advisory_xact_lock_shared(%s, hashtext(%s))",
+            (WAHA_SEND_LOCK, str(self.id)),
+        )
 
     def _sync_account_partner_to_channels(self):
         """Add account_partner_id to all existing discuss channels for this account."""
@@ -344,6 +360,7 @@ class WahaAccount(models.Model):
             _logger.info('WAHA Status Response for %s: %s', self.session_name, status_data)
 
             # Map WAHA status to model status
+            previous_status = self.status
             waha_status = status_data.get('status', 'DISCONNECTED')
             statuses = status_data.get('statuses', [])
             
@@ -365,7 +382,8 @@ class WahaAccount(models.Model):
                 self.status = 'disconnected'
                 msg = f"❌ Disconnected - WAHA Status: {waha_status}"
 
-            self.message_post(body=_('Status updated: %s (WAHA: %s)', self.status, waha_status))
+            if self.status != previous_status:
+                self.message_post(body=_('Status updated: %s (WAHA: %s)', self.status, waha_status))
             
             return {
                 'type': 'ir.actions.client',
@@ -982,8 +1000,16 @@ class WahaAccount(models.Model):
 
     @api.model
     def _cron_check_connection_status(self):
-        """Cron job to check connection status of all accounts"""
-        accounts = self.search([('status', 'in', ['connected', 'connecting'])])
+        """Cron job to check connection status of all accounts
+
+        Accounts in error, and those that were connected before, are checked
+        too: otherwise a passing failure leaves them disconnected for good.
+        """
+        accounts = self.search([
+            '|',
+            ('status', 'in', ['connected', 'connecting', 'error']),
+            '&', ('status', '=', 'disconnected'), ('phone_uid', '!=', False),
+        ])
         for account in accounts:
             try:
                 account.action_refresh_status()
@@ -992,6 +1018,7 @@ class WahaAccount(models.Model):
                     'Error checking WAHA account %s status: %s',
                     account.name, str(e)
                 )
+        self.env['waha.message']._cron_flag_unconfirmed()
 
     # ============================================================
     # NEW REFACTORED SEND METHOD (for waha_message.send_to_waha)

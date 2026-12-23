@@ -132,7 +132,9 @@ El módulo utiliza los siguientes endpoints de WAHA:
 El módulo expone el endpoint `/waha/webhook` que recibe:
 
 - `message` - Mensaje entrante
-- `message.ack` - Confirmación de mensaje (enviado/entregado/leído)
+- `message.ack` - Confirmación de mensaje (enviado/entregado/leído). Sin este evento los mensajes quedan siempre en "Enviado".
+
+Si Odoo no puede procesar un evento responde con error (500) y no lo da por recibido. Configurar los reintentos en WAHA (`config.webhooks[].retries`, o las variables `WHATSAPP_HOOK_RETRIES_*`) para que lo vuelva a enviar.
 - `session.status` - Cambio de estado de sesión
 
 ## Seguridad
