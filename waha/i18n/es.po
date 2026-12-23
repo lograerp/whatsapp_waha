@@ -29,8 +29,8 @@ msgstr "El mensaje no se envió: la cuenta de WhatsApp \"%s\" no está conectada
 #. module: waha
 #. odoo-python
 #: code:addons/waha/models/mail_thread.py:0
-msgid "The message was not sent: writing to WhatsApp groups is not supported yet."
-msgstr "El mensaje no se envió: todavía no se puede escribir en grupos de WhatsApp."
+msgid "The message was not sent: this chat has no WhatsApp number or group."
+msgstr "El mensaje no se envió: este chat no tiene un número o grupo de WhatsApp."
 
 #. module: waha
 #. odoo-python

@@ -687,10 +687,17 @@ class TestNotSentIsShown(WahaTestCommon):
             self.send_pending()
         MockApi.return_value.send_text.assert_not_called()
 
-    def test_group_gets_an_error(self):
-        with self.assertRaises(UserError):
-            self._post(self.agent, chat_id='120363000009@g.us')
-        self.assertEqual(self.posted, 0)
+    def test_message_to_group_is_sent(self):
+        contacts = self.env['waha.partner'].search_count([])
+        with patch(_MSG_API) as MockApi, patch(_PARTNER_API):
+            MockApi.return_value.send_text.return_value = {'id': 'group_1'}
+            mail_message = self._post(self.agent, chat_id='120363000009@g.us')
+            self.send_pending()
+            self.assertEqual(MockApi.return_value.send_text.call_args[0][0], '120363000009@g.us')
+        message = self.env['waha.message'].search([('mail_message_id', '=', mail_message.id)])
+        self.assertEqual((message.state, message.msg_uid), ('sent', 'group_1'))
+        # The group id must not become a contact
+        self.assertEqual(self.env['waha.partner'].search_count([]), contacts)
 
     def test_error_is_translated(self):
         self.env['res.lang']._activate_lang('es_AR')
