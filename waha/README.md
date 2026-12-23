@@ -44,6 +44,6 @@ WhatsApp en Odoo 19 usando un servidor [WAHA](https://waha.devlike.pro/).
 | "La cuenta no está conectada" | Estado de la cuenta; reconectar si hace falta. |
 | Los mensajes quedan en "Enviado" | Evento `message.ack` en WAHA. |
 | No llegan mensajes | URL, token y eventos del webhook. |
-| "No se confirmó la entrega" | Mirar WhatsApp antes de reintentar: pudo haber salido. |
+| "No se confirmó el envío" | Mirar WhatsApp antes de reintentar: pudo haber salido. |
 
 Licencia: LGPL-3.
