@@ -4,7 +4,7 @@
     'name': 'WAHA Messaging',
     'category': 'Marketing/WhatsApp',
     'summary': 'WhatsApp Integration using WAHA (WhatsApp HTTP API)',
-    'version': '19.0.2.1',
+    'version': '19.0.2.2',
     'description': """
         This module integrates Odoo with WAHA (WhatsApp HTTP API) to use WhatsApp messaging service.
         WAHA is a self-hosted WhatsApp HTTP API that you can run on your own server.
@@ -63,5 +63,6 @@
     'installable': True,
     'application': True,
     'auto_install': False,
+    'author': 'Logra ERP',
     'license': 'LGPL-3',
 }

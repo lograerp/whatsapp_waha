@@ -85,7 +85,7 @@ class WahaApi:
             _logger.error('WAHA API HTTP Error: %s %s - %s', method, url, full_error)
             
             # Re-raise with more context
-            raise Exception(full_error) from e
+            raise requests.exceptions.HTTPError(full_error, response=e.response) from e
             
         except requests.exceptions.Timeout as e:
             _logger.error('WAHA API Timeout: %s %s - Server not responding', method, url)

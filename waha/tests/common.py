@@ -20,7 +20,7 @@ class WahaTestCommon(TransactionCase):
 
         cls.test_partner = cls.env['res.partner'].create({
             'name': 'Test WA Contact',
-            'mobile': '+5491112345678',
+            'phone': '+5491112345678',
         })
 
         cls.account = cls.env['waha.account'].create({
@@ -70,10 +70,11 @@ class WahaTestCommon(TransactionCase):
     def make_waha_partner(self, phone='5491112345678', lid=None, partner=None):
         """Create a waha.partner linked to *self.account*."""
         partner = partner or self.test_partner
+        # phone_number is related to the phone of the contact
+        partner.phone = f'+{phone}'
         vals = {
             'partner_id': partner.id,
             'wa_account_id': self.account.id,
-            'phone_number': phone,
         }
         if lid:
             vals['lid'] = lid
@@ -91,3 +92,10 @@ class WahaTestCommon(TransactionCase):
         }
         data.update(overrides)
         return data
+
+    def send_pending(self):
+        """Send what is queued for after the commit, in the test transaction."""
+        self.env.flush_all()
+        self.env.cr.postcommit.clear()
+        for message in self.env['waha.message'].search([('state', '=', 'outgoing')]):
+            message._send_to_waha()

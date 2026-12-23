@@ -12,20 +12,6 @@ _PARTNER_API = 'odoo.addons.waha.models.waha_partner.WahaApi'
 ALL_APIS = [_MSG_API, _PARTNER_API]
 
 
-def _patch_all_apis(**msg_methods):
-    """Patch WahaApi in both model modules simultaneously."""
-    from contextlib import ExitStack
-    from unittest.mock import patch, MagicMock
-
-    stack = ExitStack()
-    msg_instance = MagicMock()
-    for name, retval in msg_methods.items():
-        getattr(msg_instance, name).return_value = retval
-    msg_mock = stack.enter_context(patch(_MSG_API, return_value=msg_instance))
-    stack.enter_context(patch(_PARTNER_API))
-    return stack, msg_instance
-
-
 class TestComputeContentType(WahaTestCommon):
     """_compute_content_type — payload-driven media type detection."""
 
@@ -296,7 +282,50 @@ class TestComputeMsgUid(WahaTestCommon):
                 'raw_chat_id': chat_id,
                 'raw_sender_phone': phone,
             })
+            self.send_pending()
         return msg
+
+    def test_nothing_is_sent_before_the_commit(self):
+        """A transaction that Odoo repeats must not send the message twice."""
+        channel = self.make_waha_channel('5491100004001@c.us')
+        self.env.cr.postcommit.clear()
+        with patch(_MSG_API) as MockMsgApi:
+            msg = self.env['waha.message'].create({
+                'wa_account_id': self.account.id, 'body': 'x', 'message_type': 'outbound',
+                'state': 'outgoing', 'raw_chat_id': channel.wa_chat_id,
+            })
+            self.env.flush_all()
+            MockMsgApi.return_value.send_text.assert_not_called()
+            self.assertEqual(len(self.env.cr.postcommit._funcs), 1)
+            self.env.cr.postcommit.clear()
+            MockMsgApi.return_value.send_text.return_value = {'id': 'once'}
+            msg._send_to_waha()
+            msg._send_to_waha()
+            MockMsgApi.return_value.send_text.assert_called_once()
+
+    def test_accepted_without_id_is_not_sent_again(self):
+        msg = self._create_outgoing(api_response={'raw': 'ok'})
+        self.assertEqual(msg.state, 'sent')
+        self.assertFalse(msg._can_be_sent())
+
+    def test_retry_queues_the_message(self):
+        msg = self._create_outgoing()
+        msg.state = 'error'
+        with patch(_MSG_API) as MockMsgApi:
+            MockMsgApi.return_value.send_text.return_value = {'id': 'second_try'}
+            msg.action_retry_send()
+            self.send_pending()
+        self.assertEqual((msg.state, msg.msg_uid), ('sent', 'second_try'))
+
+    def test_unconfirmed_message_is_flagged(self):
+        self.account.status = 'disconnected'
+        msg = self._create_outgoing()
+        self.assertEqual(msg.state, 'outgoing')
+        self.env.cr.execute(
+            "UPDATE waha_message SET write_date = write_date - interval '1 hour' WHERE id = %s", [msg.id])
+        self.env.invalidate_all()
+        self.env['waha.message']._cron_flag_unconfirmed()
+        self.assertEqual(msg.state, 'error')
 
     def test_outgoing_message_gets_msg_uid(self):
         msg = self._create_outgoing()
@@ -323,6 +352,7 @@ class TestComputeMsgUid(WahaTestCommon):
                 'raw_chat_id': '5491100004010@c.us',
                 'raw_sender_phone': '5491100004010',
             })
+            self.send_pending()
             MockMsgApi.return_value.send_text.assert_not_called()
 
     def test_draft_never_sends(self):
@@ -336,6 +366,7 @@ class TestComputeMsgUid(WahaTestCommon):
                 'raw_chat_id': '5491100004011@c.us',
                 'raw_sender_phone': '5491100004011',
             })
+            self.send_pending()
             MockMsgApi.return_value.send_text.assert_not_called()
 
     def test_api_error_sets_error_state(self):
@@ -351,6 +382,7 @@ class TestComputeMsgUid(WahaTestCommon):
                 'raw_chat_id': '5491100004020@c.us',
                 'raw_sender_phone': '5491100004020',
             })
+            self.send_pending()
         self.assertEqual(msg.state, 'error')
         self.assertTrue(msg.failure_reason)
 
@@ -367,6 +399,7 @@ class TestComputeMsgUid(WahaTestCommon):
                 'raw_chat_id': '5491100004021@c.us',
                 'raw_sender_phone': '5491100004021',
             })
+            self.send_pending()
         self.assertEqual(msg.failure_type, 'contact_not_found')
 
     def test_invalid_session_error_maps_to_account(self):
@@ -382,6 +415,7 @@ class TestComputeMsgUid(WahaTestCommon):
                 'raw_chat_id': '5491100004022@c.us',
                 'raw_sender_phone': '5491100004022',
             })
+            self.send_pending()
         self.assertEqual(msg.failure_type, 'account')
 
 
@@ -400,12 +434,12 @@ class TestUpdateStatusFromWebhook(WahaTestCommon):
             'raw_sender_phone': '5491100005001',
         })
 
-    def test_ack_0_sets_error(self):
+    def test_ack_minus_1_sets_error(self):
         msg = self._make_sent_msg()
-        msg.update_status_from_webhook({'ack': 0})
+        msg.update_status_from_webhook({'ack': -1})
         self.assertEqual(msg.state, 'error')
 
-    def test_ack_2_sets_sent_with_date(self):
+    def test_ack_1_sets_sent_with_date(self):
         channel = self.make_waha_channel('5491100005002@c.us')
         msg = self.env['waha.message'].create({
             'wa_account_id': self.account.id,
@@ -416,41 +450,52 @@ class TestUpdateStatusFromWebhook(WahaTestCommon):
             'raw_chat_id': '5491100005002@c.us',
             'raw_sender_phone': '5491100005002',
         })
-        msg.update_status_from_webhook({'ack': 2})
+        msg.update_status_from_webhook({'ack': 1})
         self.assertEqual(msg.state, 'sent')
         self.assertTrue(msg.sent_date)
 
-    def test_ack_3_sets_delivered_with_date(self):
+    def test_ack_2_sets_delivered_with_date(self):
         msg = self._make_sent_msg()
-        msg.update_status_from_webhook({'ack': 3})
+        msg.update_status_from_webhook({'ack': 2})
         self.assertEqual(msg.state, 'delivered')
         self.assertTrue(msg.delivered_date)
 
-    def test_ack_4_sets_read_with_date(self):
+    def test_ack_3_sets_read_with_date(self):
         msg = self._make_sent_msg()
-        msg.update_status_from_webhook({'ack': 4})
+        msg.update_status_from_webhook({'ack': 3})
         self.assertEqual(msg.state, 'read')
         self.assertTrue(msg.read_date)
 
-    def test_ack_5_also_sets_read(self):
+    def test_ack_4_also_sets_read(self):
         msg = self._make_sent_msg()
-        msg.update_status_from_webhook({'ack': 5})
+        msg.update_status_from_webhook({'ack': 4})
+        self.assertEqual(msg.state, 'read')
+
+    def test_ack_0_pending_changes_nothing(self):
+        msg = self._make_sent_msg()
+        msg.update_status_from_webhook({'ack': 0})
+        self.assertEqual(msg.state, 'sent')
+
+    def test_late_error_does_not_undo_a_read_message(self):
+        msg = self._make_sent_msg()
+        msg.update_status_from_webhook({'ack': 3})
+        msg.update_status_from_webhook({'ack': -1})
         self.assertEqual(msg.state, 'read')
 
     def test_out_of_order_ack_does_not_rollback(self):
         """A 'delivered' ACK after 'read' must not revert the state."""
         msg = self._make_sent_msg()
-        msg.update_status_from_webhook({'ack': 4})  # read
-        msg.update_status_from_webhook({'ack': 3})  # delivered (late)
+        msg.update_status_from_webhook({'ack': 3})  # read
+        msg.update_status_from_webhook({'ack': 2})  # delivered (late)
         self.assertEqual(msg.state, 'read')
 
     def test_timestamps_not_overwritten(self):
         """If sent_date is already set, a second ACK 2 must not overwrite it."""
         from odoo import fields
         msg = self._make_sent_msg()
-        msg.update_status_from_webhook({'ack': 2})
+        msg.update_status_from_webhook({'ack': 1})
         first_sent_date = msg.sent_date
-        msg.update_status_from_webhook({'ack': 2})
+        msg.update_status_from_webhook({'ack': 1})
         self.assertEqual(msg.sent_date, first_sent_date)
 
 
@@ -480,14 +525,17 @@ class TestDiscussMessagePostBridge(WahaTestCommon):
 
     def test_outbound_discuss_post_links_existing_mail_message(self):
         channel = self.make_waha_channel('5491100006001@c.us')
+        channel.write({'channel_partner_ids': [(4, self.test_partner.id)]})
         with patch(_MSG_API) as MockApi:
             MockApi.return_value.send_text.return_value = {
                 'id': 'true_5491100006001@c.us_outbound_linked'
             }
             mail_message = channel.message_post(
                 body='Message from Odoo',
-                author_id=self.env.user.partner_id.id,
+                message_type='comment',
+                author_id=self.admin_user.partner_id.id,
             )
+            self.send_pending()
         waha_message = self.env['waha.message'].search([
             ('mail_message_id', '=', mail_message.id),
             ('msg_uid', '=', 'true_5491100006001@c.us_outbound_linked'),
@@ -497,6 +545,7 @@ class TestDiscussMessagePostBridge(WahaTestCommon):
 
     def test_outbound_discuss_reply_sets_waha_parent(self):
         channel = self.make_waha_channel('5491100006002@c.us')
+        channel.write({'channel_partner_ids': [(4, self.test_partner.id)]})
         with patch(_MSG_API) as MockApi:
             MockApi.return_value.send_text.side_effect = [
                 {'id': 'true_5491100006002@c.us_parent'},
@@ -504,19 +553,24 @@ class TestDiscussMessagePostBridge(WahaTestCommon):
             ]
             parent_mail = channel.message_post(
                 body='Parent from Odoo',
-                author_id=self.env.user.partner_id.id,
+                message_type='comment',
+                author_id=self.admin_user.partner_id.id,
             )
+            self.send_pending()
             child_mail = channel.message_post(
                 body='Child from Odoo',
-                author_id=self.env.user.partner_id.id,
+                message_type='comment',
+                author_id=self.admin_user.partner_id.id,
                 parent_id=parent_mail.id,
             )
+            self.send_pending()
         parent_waha = self.env['waha.message'].search([
             ('mail_message_id', '=', parent_mail.id),
         ], limit=1)
         child_waha = self.env['waha.message'].search([
             ('mail_message_id', '=', child_mail.id),
         ], limit=1)
+        self.assertTrue(parent_waha)
         self.assertEqual(child_waha.reply_to_message_id, parent_waha)
         self.assertEqual(child_waha.reply_to_msg_uid, parent_waha.msg_uid)
 
@@ -526,6 +580,7 @@ class TestDiscussMessagePostBridge(WahaTestCommon):
         self.make_waha_partner(phone='5491100006003')
         parent_mail = channel.with_context(skip_whatsapp_send=True).message_post(
             body='Parent from Odoo without link',
+            message_type='comment',
             author_id=self.env.user.partner_id.id,
         )
         parent_waha = self.env['waha.message'].create({
@@ -534,6 +589,7 @@ class TestDiscussMessagePostBridge(WahaTestCommon):
             'body': 'Parent from Odoo without link',
             'message_type': 'outbound',
             'state': 'sent',
+            'sent_date': parent_mail.date,
             'raw_chat_id': '5491100006003@c.us',
             'raw_sender_phone': '5491100006003',
         })
@@ -551,6 +607,7 @@ class TestDiscussMessagePostBridge(WahaTestCommon):
             'reply_to_msg_uid': parent_waha.msg_uid,
         })
 
+        self.env.flush_all()  # the Discuss message is created on flush
         self.assertEqual(parent_waha.mail_message_id, parent_mail)
         self.assertEqual(reply.mail_message_id.parent_id, parent_mail)
 
@@ -559,6 +616,7 @@ class TestDiscussMessagePostBridge(WahaTestCommon):
         for _idx in range(2):
             channel.with_context(skip_whatsapp_send=True).message_post(
                 body='Ambiguous parent',
+                message_type='comment',
                 author_id=self.env.user.partner_id.id,
             )
         parent_waha = self.env['waha.message'].create({

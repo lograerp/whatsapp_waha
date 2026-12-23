@@ -183,7 +183,7 @@ class TestActionGetQr(WahaTestCommon):
             }
             MockApi.return_value.get_qr_code.return_value = {'qr': qr_b64}
             self.account.action_get_qr()
-        self.assertEqual(self.account.qr_code, qr_b64)
+        self.assertEqual(self.account.qr_code, qr_b64.encode())
 
     def test_scan_qr_strips_data_uri_prefix(self):
         qr_b64 = 'data:image/png;base64,aGVsbG8='
@@ -193,7 +193,7 @@ class TestActionGetQr(WahaTestCommon):
             }
             MockApi.return_value.get_qr_code.return_value = {'qr': qr_b64}
             self.account.action_get_qr()
-        self.assertEqual(self.account.qr_code, 'aGVsbG8=')
+        self.assertEqual(self.account.qr_code, b'aGVsbG8=')
 
     def test_scan_qr_sets_expiry(self):
         with patch(_API) as MockApi:
@@ -333,10 +333,34 @@ class TestCronCheckConnection(WahaTestCommon):
             'status': 'disconnected',
             'notify_user_ids': [(4, self.admin_user.id)],
         })
-        with patch.object(disc_acc.__class__, 'action_refresh_status') as mock_refresh:
+        refreshed = self._run_cron()
+        self.assertNotIn(disc_acc.id, refreshed)
+
+    def _run_cron(self):
+        """Run the cron and return the ids of the accounts it checked."""
+        refreshed = []
+        with patch.object(
+            self.env.registry['waha.account'], 'action_refresh_status',
+            lambda account: refreshed.append(account.id),
+        ):
             self.env['waha.account']._cron_check_connection_status()
-        # The disconnected account must never be called
-        self.assertEqual(mock_refresh.call_count, 0)
+        return refreshed
+
+    def test_cron_rechecks_accounts_in_error(self):
+        """A passing network failure must not leave the account in error."""
+        self.account.status = 'error'
+        self.assertIn(self.account.id, self._run_cron())
+
+    def test_cron_rechecks_accounts_connected_before(self):
+        self.account.write({'status': 'disconnected', 'phone_uid': '5491112345678@c.us'})
+        self.assertIn(self.account.id, self._run_cron())
+
+    def test_refresh_posts_only_when_status_changes(self):
+        before = len(self.account.message_ids)
+        with patch(_API) as MockApi:
+            MockApi.return_value.get_session_status.return_value = {'status': 'WORKING'}
+            self.account.action_refresh_status()
+        self.assertEqual(len(self.account.message_ids), before)
 
     def test_cron_handles_individual_account_error(self):
         """An exception in one account must not abort the whole cron."""
