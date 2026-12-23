@@ -49,8 +49,8 @@ class MailThread(models.AbstractModel):
                 'The message was not sent: the WhatsApp account "%s" is not connected.',
                 channel.whatsapp_account_id.name,
             ))
-        if channel.whatsapp_group_id or '@g.us' in (channel.wa_chat_id or ''):
-            raise UserError(_('The message was not sent: writing to WhatsApp groups is not supported yet.'))
+        if not channel.wa_chat_id:
+            raise UserError(_('The message was not sent: this chat has no WhatsApp number or group.'))
 
     def _create_whatsapp_message(self, mail_message, kwargs):
         """Create the waha.message; it is sent after the commit."""
@@ -68,8 +68,10 @@ class MailThread(models.AbstractModel):
             'mail_message_id': mail_message.id,
         }
         # The recipient is the chat itself, not one of the channel members.
+        # A group has no contact: its id is not a phone number.
         recipient, _sep, server = chat_id.partition('@')
-        values['raw_sender_lid' if server == 'lid' else 'raw_sender_phone'] = recipient
+        if server != 'g.us':
+            values['raw_sender_lid' if server == 'lid' else 'raw_sender_phone'] = recipient
 
         if kwargs.get('parent_id'):
             parent = self.env['waha.message'].sudo().search([
