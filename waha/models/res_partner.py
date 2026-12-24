@@ -121,17 +121,12 @@ class ResPartner(models.Model):
         """View WhatsApp messages for this partner"""
         self.ensure_one()
         
-        numbers = []
-        if self.phone:
-            numbers.append(self.phone)
-        
         return {
             'name': _('WhatsApp Messages'),
             'type': 'ir.actions.act_window',
             'res_model': 'waha.message',
             'view_mode': 'list,form',
-            'domain': [('mobile_number', 'in', numbers)],
-            'context': {'default_mobile_number': self.phone}
+            'domain': [('partner_id', '=', self.id)],
         }
 
     def action_get_whatsapp_info(self):

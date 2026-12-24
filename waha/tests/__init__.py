@@ -5,3 +5,4 @@ from . import (
     test_webhook,
     test_waha_composer,
 )
+from . import test_unique

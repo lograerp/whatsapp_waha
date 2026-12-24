@@ -11,11 +11,10 @@ class WahaGroup(models.Model):
     _name = 'waha.group'
     _description = 'WhatsApp Group'
     _rec_name = 'name'
-    # Odoo 19 ignores _sql_constraints (it needs models.Constraint): this rule
-    # does NOT exist in the database.
-    _sql_constraints = [
-        ('group_id_unique', 'UNIQUE(group_id)', 'The Group ID must be unique!')
-    ]
+    _group_id_unique = models.Constraint(
+        'UNIQUE(group_id)',
+        'The Group ID must be unique!',
+    )
 
     name = fields.Char(
         string='Group Name',

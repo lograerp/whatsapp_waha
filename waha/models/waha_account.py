@@ -130,14 +130,11 @@ class WahaAccount(models.Model):
         compute='_compute_templates_count'
     )
 
-    # Odoo 19 ignores _sql_constraints (it needs models.Constraint): this rule
-    # does NOT exist in the database.
-    _sql_constraints = [
-        ('phone_uid_unique', 'unique(phone_uid)',
-         "The same phone number ID already exists"),
-        ('session_name_unique', 'unique(session_name)',
-         "Session name must be unique")
-    ]
+    # The webhook finds the account by its session.
+    _session_name_unique = models.Constraint(
+        'UNIQUE(session_name)',
+        "Session name must be unique",
+    )
 
     def write(self, vals):
         res = super().write(vals)
@@ -668,9 +665,12 @@ class WahaAccount(models.Model):
                             # Create message - auto-compute will handle:
                             # 1. waha_partner_id
                             # 2. mail_message_id (Discuss message)
-                            waha_msg = self.env['waha.message'].with_context(
-                                allow_outbound_discuss_sync=True
-                            ).create(vals)
+                            # The savepoint discards only this one if the
+                            # webhook records it at the same time.
+                            with self.env.cr.savepoint():
+                                waha_msg = self.env['waha.message'].with_context(
+                                    allow_outbound_discuss_sync=True
+                                ).create(vals)
                             
                             if waha_msg:
                                 messages_created += 1

@@ -9,6 +9,8 @@ from datetime import datetime, timedelta
 from functools import partial
 from html.parser import HTMLParser
 
+from psycopg2 import IntegrityError
+
 from odoo import SUPERUSER_ID, models, fields, api, _
 from odoo.exceptions import ValidationError, UserError
 from odoo.addons.mail.tools.discuss import Store
@@ -326,13 +328,10 @@ class WahaMessage(models.Model):
 
     active = fields.Boolean(default=True)
 
-    # Odoo 19 ignores _sql_constraints (it needs models.Constraint): this rule
-    # does NOT exist in the database.
-    _sql_constraints = [
-        ('unique_msg_uid',
-         'unique(msg_uid, wa_account_id)',
-         "Each WhatsApp message ID must be unique per account.")
-    ]
+    _unique_msg_uid = models.UniqueIndex(
+        "(msg_uid, wa_account_id) WHERE msg_uid IS NOT NULL AND msg_uid != ''",
+        "Each WhatsApp message ID must be unique per account.",
+    )
     
     @api.constrains('discuss_channel_id', 'mail_message_id')
     def _check_chat_channel_consistency(self):
@@ -526,8 +525,8 @@ class WahaMessage(models.Model):
         - discuss_channel_id and waha_partner_id exist
         - No mail_message_id exists yet
         - It is inbound, or the context has allow_outbound_discuss_sync (sent
-          from the phone, or imported). Other outbound messages are not posted:
-          those sent with the composer do not appear in Discuss.
+          from the phone, or imported). What is written in Odoo is already
+          linked, except drafts of the composer, which are not posted.
         
         The post uses skip_whatsapp_send, so it is not sent back to WhatsApp.
         """
@@ -895,7 +894,14 @@ class WahaMessage(models.Model):
         # (also of those sent before one failed).
         if len(all_uids) > 1 or (all_uids and vals['state'] == 'error'):
             vals['attachment_msg_uids'] = all_uids
-        self.write(vals)
+        try:
+            with self.env.cr.savepoint():
+                self.write(vals)
+        except IntegrityError:
+            # Another record has this id. Never lose that the message was sent.
+            _logger.error('waha.message %s: id already recorded', self.id)
+            vals['msg_uid'] = False
+            self.write(vals)
         self._push_delivery_state()
 
     def _call_waha(self, api_client, all_uids):

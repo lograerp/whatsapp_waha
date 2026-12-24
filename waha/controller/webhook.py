@@ -2,16 +2,23 @@
 import hmac
 import json
 import logging
+import random
+import time
 from contextlib import closing
 from datetime import datetime, timedelta
 
+from psycopg2 import IntegrityError, InternalError, OperationalError
+
 from odoo import http, fields
+from odoo.exceptions import ConcurrencyError
 from odoo.http import request
 from odoo.sql_db import db_connect
 
 from ..models.waha_account import WAHA_MESSAGE_LOCK, WAHA_SEND_LOCK
 
 _logger = logging.getLogger(__name__)
+
+MAX_ATTEMPTS = 5
 
 
 class WahaWebhookController(http.Controller):
@@ -95,6 +102,9 @@ class WahaWebhookController(http.Controller):
            progress on the account to commit (they hold the lock shared);
         2. hold a lock per message id, because WAHA may deliver the same
            message twice at once (``message`` and ``message.any``).
+
+        Different messages of the same chat are not serialized. If they collide,
+        the database rejects one and it is processed again from the start.
         """
         payload = data.get('payload') or {}
         account_id = account.id
@@ -103,11 +113,21 @@ class WahaWebhookController(http.Controller):
                 self._wait_lock(lock_cr, WAHA_SEND_LOCK, str(account_id))
                 lock_cr.rollback()  # only a barrier: do not block new sends
             self._wait_lock(lock_cr, WAHA_MESSAGE_LOCK, '%s:%s' % (account_id, payload.get('id')))
-            request.env.cr.rollback()
-            request.env.invalidate_all()
-            self._handle_incoming_message(data)
-            # Commit before the lock is released.
-            request.env.cr.commit()
+            for attempt in range(MAX_ATTEMPTS):
+                request.env.cr.rollback()
+                request.env.transaction.reset()
+                try:
+                    self._handle_incoming_message(data)
+                    # Commit before the lock is released.
+                    request.env.cr.commit()
+                    return
+                except (IntegrityError, OperationalError, InternalError, ConcurrencyError) as e:
+                    # Another message created the same channel or contact, or
+                    # updated the same channel: start again and use it.
+                    if attempt == MAX_ATTEMPTS - 1:
+                        raise
+                    _logger.info('Message %s: retrying after %s', payload.get('id'), type(e).__name__)
+                    time.sleep(random.uniform(0.05, 0.2 * (attempt + 1)))
 
     def _wait_lock(self, cr, namespace, key):
         cr.execute("SET LOCAL lock_timeout = '8s'")

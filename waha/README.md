@@ -33,8 +33,8 @@ WhatsApp en Odoo 19 usando un servidor [WAHA](https://waha.devlike.pro/).
 
 - **Discuss:** los chats están en la categoría WhatsApp. Si el mensaje no se
   puede enviar, aparece el motivo y no se publica.
-- **Contacto → WhatsApp:** abre un asistente. Ese mensaje no aparece en Discuss;
-  se ve en **WhatsApp → Mensajes**.
+- **Contacto → Enviar WhatsApp:** abre un asistente. El mensaje aparece en el
+  chat de ese contacto en Discuss, que ven quienes atienden la cuenta.
 
 ## Problemas frecuentes
 

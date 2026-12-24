@@ -45,8 +45,10 @@ Si queda en `outgoing` más de 15 minutos, la tarea automática lo pasa a `error
 No se reintenta solo, porque no se sabe si WAHA lo recibió: antes de usar
 Reintentar hay que mirar WhatsApp.
 
-El asistente del contacto (`waha.composer`) envía por el mismo camino, pero **su
-mensaje no aparece en Discuss** y "Programar" solo guarda un borrador.
+El asistente del contacto (`waha.composer`) publica en el chat y envía por el
+mismo camino. Usa el chat que el contacto ya tiene, que casi siempre es `@lid`:
+escribirle al teléfono (`@c.us`) abriría otro. "Programar" solo guarda un
+borrador, que no aparece en Discuss.
 
 ## Recepción (`POST /waha/webhook`)
 
@@ -60,6 +62,8 @@ mensaje no aparece en Discuss** y "Programar" solo guarda un borrador.
    (adjuntos 2 en adelante) o completando un envío reciente que quedó sin id.
 4. Si es nuevo, resuelve el canal y crea el `waha.message`; ese `create` publica
    en Discuss. Después descarga el archivo adjunto.
+5. Si choca con otro mensaje simultáneo (mismo chat o contacto nuevo), la base
+   rechaza uno, que se procesa otra vez desde el principio, hasta 5 intentos.
 
 Un error interno responde 500 a propósito, para que WAHA pueda reintentar. No
 convertirlo en 200: el mensaje se perdería.
@@ -93,17 +97,22 @@ Odoo no configura el webhook. En la sesión de WAHA hay que cargar la URL de
 - `notify_user_ids` define quiénes entran al canal **cuando se crea**. Agregar a
   alguien después no lo suma a los canales existentes.
 
+## Reglas en la base
+
+- Un `msg_uid` por cuenta, un canal de WhatsApp por chat y cuenta, un
+  `waha.partner` por contacto y cuenta, y una cuenta por sesión.
+- Se declaran con `models.Constraint` o `models.UniqueIndex`: Odoo 19 ignora
+  `_sql_constraints`. Si hay duplicados, la actualización no crea la regla y solo
+  lo avisa en el log: comprobar que exista en la base.
+- Un canal archivado se reutiliza si llega un mensaje de ese chat.
+
 ## Limitaciones conocidas
 
-- `_sql_constraints` no tiene efecto en Odoo 19: no hay unicidad en la base.
-  Para activarla con `models.Constraint` primero hay que limpiar duplicados.
-- Dos primeros mensajes distintos a la vez todavía pueden crear dos canales del
-  mismo chat.
+- El LID no es único por cuenta: hay contactos viejos repetidos. Para exigirlo
+  primero hay que unirlos.
 - Al actualizar el módulo se reactiva su tarea automática. En una copia de
   pruebas hay que apagarla y mantener archivadas las cuentas.
 - Sincronizar participantes agrega contactos externos como miembros del canal.
-- "Ver mensajes de WhatsApp" del contacto filtra por `mobile_number`, un campo
-  que `waha.message` no tiene.
 - La acción de servidor sobre varios contactos pasa valores que el asistente no
   usa: no es un envío masivo.
 - Métodos sin uso, no tomarlos de ejemplo: `_send_waha_message`,
