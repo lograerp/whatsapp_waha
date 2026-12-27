@@ -34,6 +34,10 @@ class TestComputeMobileNumberFormatted(WahaTestCommon):
 class TestActionSendMessage(WahaTestCommon):
     """action_send_message — message creation and linking."""
 
+    def _no_waha_data(self, api):
+        for name in ('get_lid_by_phone', 'get_phone_by_lid', 'get_contact'):
+            getattr(api.return_value, name).return_value = {}
+
     def _compose_and_send(self, mobile='+5491112345678', body='<p>Hello</p>',
                           res_model=None, res_id=None):
         vals = {
@@ -47,7 +51,8 @@ class TestActionSendMessage(WahaTestCommon):
             vals['res_id'] = res_id
 
         composer = self.env['waha.composer'].create(vals)
-        with patch(_PARTNER_API), patch(_MSG_API):
+        with patch(_PARTNER_API) as PartnerApi, patch(_MSG_API):
+            self._no_waha_data(PartnerApi)
             result = composer.action_send_message()
         return result
 
@@ -78,14 +83,76 @@ class TestActionSendMessage(WahaTestCommon):
         ])
         self.assertTrue(channel)
 
-    @unittest.skip('Not implemented in the composer')
-    def test_html_stripped_from_body(self):
-        self._compose_and_send(body='<b>Bold text</b>', mobile='+5491100020002')
-        msg = self.env['waha.message'].search([
-            ('wa_account_id', '=', self.account.id),
-            ('raw_sender_phone', '=', '5491100020002'),
-        ], order='id desc', limit=1)
-        self.assertEqual(msg.body, 'Bold text')
+    def test_text_is_sent_as_written(self):
+        text = 'Hola *Ana* & <b>Beto</b>\nsegunda línea\n\nfin'
+        composer = self.env['waha.composer'].create({
+            'wa_account_id': self.account.id, 'mobile_number': '+5491100020002', 'body': text,
+        })
+        with patch(_PARTNER_API) as PartnerApi, patch(_MSG_API) as MsgApi:
+            self._no_waha_data(PartnerApi)
+            MsgApi.return_value.send_text.return_value = {'id': 'composer_1'}
+            composer.action_send_message()
+            self.send_pending()
+            chat_id, sent = MsgApi.return_value.send_text.call_args[0][:2]
+        self.assertEqual((chat_id, sent), ('5491100020002@c.us', text))
+
+    def test_message_appears_in_the_chat(self):
+        self._compose_and_send(body='Hola', mobile='+5491100020005')
+        msg = self.env['waha.message'].search([('wa_account_id', '=', self.account.id)], order='id desc', limit=1)
+        self.assertEqual(msg.mail_message_id.model, 'discuss.channel')
+        self.assertEqual(msg.mail_message_id.res_id, msg.discuss_channel_id.id)
+        self.assertEqual(msg.mail_message_id.author_id, self.env.user.partner_id)
+        self.assertIn('Hola', msg.mail_message_id.body)
+
+    def test_uses_the_chat_the_contact_already_has(self):
+        """WhatsApp identified the chat by LID: do not open another by phone."""
+        self.make_waha_partner(lid='777001')
+        channel = self.make_waha_channel(chat_id='777001@lid')
+        self._compose_and_send(res_model='res.partner', res_id=self.test_partner.id)
+        channels = self.env['discuss.channel'].search([('whatsapp_account_id', '=', self.account.id)])
+        self.assertEqual(channels, channel)
+        msg = self.env['waha.message'].search([('discuss_channel_id', '=', channel.id)])
+        self.assertEqual((msg.raw_chat_id, msg.partner_id), ('777001@lid', self.test_partner))
+
+    def test_phone_with_format_finds_the_contact(self):
+        self.test_partner.phone = '+54 9 11 1234-5678'
+        contacts = self.env['res.partner'].search_count([])
+        self._compose_and_send(
+            mobile='+54 9 11 1234-5678', res_model='res.partner', res_id=self.test_partner.id)
+        self.assertEqual(self.env['res.partner'].search_count([]), contacts)
+
+    def test_edited_number_is_not_sent_to_the_contact(self):
+        self.make_waha_partner(lid='777002')
+        self.make_waha_channel(chat_id='777002@lid')
+        self._compose_and_send(
+            mobile='+5491100020006', res_model='res.partner', res_id=self.test_partner.id)
+        msg = self.env['waha.message'].search([('wa_account_id', '=', self.account.id)], order='id desc', limit=1)
+        self.assertEqual(msg.raw_chat_id, '5491100020006@c.us')
+
+    def test_user_who_is_not_in_the_chat_can_send(self):
+        self.make_waha_partner(lid='777003')
+        channel = self.make_waha_channel(chat_id='777003@lid')
+        user = self.env['res.users'].create({
+            'name': 'Ventas', 'login': 'ventas_waha', 'group_ids': [(4, self.env.ref('waha.group_waha_user').id)],
+        })
+        composer = self.env['waha.composer'].with_user(user).create({
+            'wa_account_id': self.account.id, 'mobile_number': '+5491112345678', 'body': 'Hola',
+            'attachment_ids': [(0, 0, {'name': 'a.txt', 'raw': b'hola', 'mimetype': 'text/plain'})],
+        })
+        with patch(_PARTNER_API) as PartnerApi, patch(_MSG_API):
+            self._no_waha_data(PartnerApi)
+            composer.action_send_message()
+        msg = self.env['waha.message'].search([('discuss_channel_id', '=', channel.id)])
+        self.assertEqual(msg.mail_message_id.author_id, user.partner_id)
+        self.assertEqual(len(msg.attachment_ids), 1)
+        self.assertEqual(len(msg.mail_message_id.attachment_ids), 1)
+
+    def test_contact_messages_action(self):
+        self._compose_and_send(res_model='res.partner', res_id=self.test_partner.id)
+        action = self.test_partner.action_view_whatsapp_messages()
+        found = self.env[action['res_model']].search(action['domain'])
+        self.assertEqual(len(found), 1)
+        self.assertEqual(self.test_partner.waha_messages_count, 1)
 
     @unittest.skip('Not implemented in the composer')
     def test_links_to_related_record_chatter(self):
@@ -128,11 +195,10 @@ class TestActionSendMessage(WahaTestCommon):
         with self.assertRaises(ValidationError):
             composer.action_send_message()
 
-    @unittest.skip('Not implemented in the composer')
     def test_attachment_sets_document_content_type(self):
         attachment = self.env['ir.attachment'].create({
             'name': 'test.pdf',
-            'datas': b'fake_pdf_content'.hex(),
+            'raw': b'fake_pdf_content',
             'mimetype': 'application/pdf',
         })
         composer = self.env['waha.composer'].create({
@@ -141,7 +207,8 @@ class TestActionSendMessage(WahaTestCommon):
             'body': 'With attachment',
             'attachment_ids': [(4, attachment.id)],
         })
-        with patch(_PARTNER_API), patch(_MSG_API):
+        with patch(_PARTNER_API) as PartnerApi, patch(_MSG_API):
+            self._no_waha_data(PartnerApi)
             composer.action_send_message()
         msg = self.env['waha.message'].search([
             ('raw_sender_phone', '=', '5491100020004'),
@@ -159,7 +226,7 @@ class TestActionScheduleMessage(WahaTestCommon):
             'mobile_number': '+5491100021001',
             'body': '<p>Scheduled</p>',
         })
-        with patch(_PARTNER_API), patch(_MSG_API) as MockMsgApi:
+        with patch(_PARTNER_API, **{'return_value.get_lid_by_phone.return_value': {}, 'return_value.get_contact.return_value': {}}), patch(_MSG_API) as MockMsgApi:
             composer.action_schedule_message()
         # The WAHA API must never be called for a draft
         MockMsgApi.return_value.send_text.assert_not_called()
@@ -170,7 +237,7 @@ class TestActionScheduleMessage(WahaTestCommon):
             'mobile_number': '+5491100021002',
             'body': 'Scheduled body',
         })
-        with patch(_PARTNER_API), patch(_MSG_API):
+        with patch(_PARTNER_API, **{'return_value.get_lid_by_phone.return_value': {}, 'return_value.get_contact.return_value': {}}), patch(_MSG_API):
             composer.action_schedule_message()
         msg = self.env['waha.message'].search([
             ('raw_sender_phone', '=', '5491100021002'),
@@ -185,6 +252,6 @@ class TestActionScheduleMessage(WahaTestCommon):
             'mobile_number': '+5491100021003',
             'body': 'Scheduled',
         })
-        with patch(_PARTNER_API), patch(_MSG_API):
+        with patch(_PARTNER_API, **{'return_value.get_lid_by_phone.return_value': {}, 'return_value.get_contact.return_value': {}}), patch(_MSG_API):
             result = composer.action_schedule_message()
         self.assertEqual(result['params']['type'], 'info')

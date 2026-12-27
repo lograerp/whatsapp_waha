@@ -97,13 +97,10 @@ class WahaPartner(models.Model):
     
     active = fields.Boolean(default=True)
     
-    # Odoo 19 ignores _sql_constraints (it needs models.Constraint): this rule
-    # does NOT exist in the database.
-    _sql_constraints = [
-        ('unique_partner_per_account',
-         'unique(partner_id, wa_account_id)',
-         "Each partner can only have one WhatsApp contact per account."),
-    ]
+    _unique_partner_per_account = models.Constraint(
+        'UNIQUE(partner_id, wa_account_id)',
+        "Each partner can only have one WhatsApp contact per account.",
+    )
 
     # ============================================================
     # COMPUTED FIELDS - LID/PHONE RELATIONSHIP

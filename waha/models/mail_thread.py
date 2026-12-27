@@ -12,7 +12,10 @@ class MailThread(models.AbstractModel):
             self._name != 'discuss.channel'
             or self.env.context.get('skip_whatsapp_send')
             or not self.is_whatsapp
-            or not self._is_whatsapp_user_message(kwargs)
+            or not (
+                self.env.context.get('waha_from_composer')  # also automations (OdooBot)
+                or self._is_whatsapp_user_message(kwargs)
+            )
         ):
             return super().message_post(**kwargs)
 
@@ -66,6 +69,7 @@ class MailThread(models.AbstractModel):
             'raw_chat_id': chat_id,
             # Linked here to prevent a second Discuss message
             'mail_message_id': mail_message.id,
+            'wa_template_id': self.env.context.get('waha_template_id', False),
         }
         # The recipient is the chat itself, not one of the channel members.
         # A group has no contact: its id is not a phone number.

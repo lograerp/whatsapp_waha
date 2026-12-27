@@ -48,6 +48,11 @@ class DiscussChannel(models.Model):
         ondelete='set null'
     )
 
+    _wa_chat_unique = models.UniqueIndex(
+        "(whatsapp_account_id, wa_chat_id) WHERE is_whatsapp AND wa_chat_id IS NOT NULL AND wa_chat_id != ''",
+        "This WhatsApp chat already has a channel.",
+    )
+
     # ------------------------------------------------------------------
     # Factories
     # ------------------------------------------------------------------
@@ -56,18 +61,20 @@ class DiscussChannel(models.Model):
     def find_or_create_wa(self, wa_account, chat_id, partner=None):
         """Get or create the WhatsApp discuss.channel for a WAHA chat id.
 
-        Works for contacts (@c.us, @lid) and groups (@g.us). Nothing in the
-        database prevents two channels for the same chat: two different first
-        messages processed at once can still create both.
+        Works for contacts (@c.us, @lid) and groups (@g.us). An archived
+        channel is reused. If another transaction creates the same channel at
+        once, the database rejects the second one (see _wa_chat_unique).
         """
-        channel = self.sudo().search([
+        channel = self.sudo().with_context(active_test=False).search([
             ('is_whatsapp', '=', True),
             ('wa_chat_id', '=', chat_id),
             ('whatsapp_account_id', '=', wa_account.id),
         ], limit=1)
 
         if channel:
-            return channel
+            if not channel.active:
+                channel.active = True
+            return channel.with_env(self.sudo().env)
 
         is_group = '@g.us' in chat_id
         if is_group:
